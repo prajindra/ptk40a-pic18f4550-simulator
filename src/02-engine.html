@@ -1,0 +1,1937 @@
+<script>
+/* PIC18F4550 C-subset compiler (XC8 style) + board simulator */
+const PicSim = (() => {
+'use strict';
+function cerr(line, msg) { const e = new Error(msg); e.line = line; e.kind = 'compile'; return e; }
+
+/* ---------------- Registers ---------------- */
+const REGS = {};
+function reg(name, reset, bits) { REGS[name] = { reset, bits: bits || {} }; }
+function bl(arr) { const o = {}; arr.forEach(([n, p, w]) => { o[n] = [p, w || 1]; }); return o; }
+for (const P of ['A', 'B', 'C', 'D', 'E']) {
+  const n = P === 'E' ? 4 : 8, pb = {}, lb = {}, tb = {};
+  for (let i = 0; i < n; i++) { pb['R' + P + i] = [i, 1]; lb['LAT' + P + i] = [i, 1]; tb['TRIS' + P + i] = [i, 1]; tb['R' + P + i] = [i, 1]; }
+  reg('PORT' + P, 0, pb); reg('LAT' + P, 0, lb); reg('TRIS' + P, P === 'E' ? 0x07 : 0xFF, tb);
+}
+reg('INTCON', 0, bl([['RBIF',0],['INT0IF',1],['INT0F',1],['TMR0IF',2],['T0IF',2],['RBIE',3],['INT0IE',4],['INT0E',4],['TMR0IE',5],['T0IE',5],['PEIE',6],['GIEL',6],['GIE',7],['GIEH',7]]));
+reg('INTCON2', 0xF5, bl([['RBIP',0],['TMR0IP',2],['INTEDG2',4],['INTEDG1',5],['INTEDG0',6],['RBPU',7],['NOT_RBPU',7],['nRBPU',7]]));
+reg('INTCON3', 0xC0, bl([['INT1IF',0],['INT1F',0],['INT2IF',1],['INT2F',1],['INT1IE',3],['INT1E',3],['INT2IE',4],['INT2E',4],['INT1IP',6],['INT2IP',7]]));
+reg('T0CON', 0xFF, bl([['T0PS',0,3],['T0PS0',0],['T0PS1',1],['T0PS2',2],['PSA',3],['T0SE',4],['T0CS',5],['T08BIT',6],['TMR0ON',7]]));
+reg('TMR0L', 0); reg('TMR0H', 0);
+reg('ADCON0', 0, bl([['ADON',0],['GO_DONE',1],['GO',1],['DONE',1],['GO_nDONE',1],['NOT_DONE',1],['GODONE',1],['CHS',2,4],['CHS0',2],['CHS1',3],['CHS2',4],['CHS3',5]]));
+reg('ADCON1', 0, bl([['PCFG',0,4],['PCFG0',0],['PCFG1',1],['PCFG2',2],['PCFG3',3],['VCFG',4,2],['VCFG0',4],['VCFG1',5]]));
+reg('ADCON2', 0, bl([['ADCS',0,3],['ADCS0',0],['ADCS1',1],['ADCS2',2],['ACQT',3,3],['ACQT0',3],['ACQT1',4],['ACQT2',5],['ADFM',7]]));
+reg('ADRESH', 0); reg('ADRESL', 0);
+reg('PIR1', 0x10, bl([['TMR1IF',0],['TMR2IF',1],['CCP1IF',2],['SSPIF',3],['TXIF',4],['RCIF',5],['ADIF',6],['SPPIF',7]]));
+reg('PIE1', 0, bl([['TMR1IE',0],['TMR2IE',1],['CCP1IE',2],['SSPIE',3],['TXIE',4],['RCIE',5],['ADIE',6],['SPPIE',7]]));
+reg('TXSTA', 0x02, bl([['TX9D',0],['TRMT',1],['BRGH',2],['SENDB',3],['SYNC',4],['TXEN',5],['TX9',6],['CSRC',7]]));
+reg('RCSTA', 0, bl([['RX9D',0],['OERR',1],['FERR',2],['ADDEN',3],['CREN',4],['SREN',5],['RX9',6],['SPEN',7]]));
+reg('BAUDCON', 0x40, bl([['ABDEN',0],['WUE',1],['BRG16',3],['TXCKP',4],['RXDTP',5],['RCIDL',6],['ABDOVF',7]]));
+reg('RCON', 0x1C, bl([['BOR',0],['POR',1],['PD',2],['TO',3],['RI',4],['SBOREN',6],['IPEN',7]]));
+reg('CMCON', 0x07, bl([['CM',0,3]]));
+['SPBRG','SPBRGH','TXREG','RCREG','OSCCON','T1CON','TMR1L','TMR1H','T2CON','TMR2','PR2','CCP1CON','CCPR1L','CCPR1H','CCP2CON','CCPR2L','CCPR2H','UCON','UCFG','SSPCON1','SSPSTAT','SSPBUF','WDTCON','HLVDCON','CVRCON','IPR1','PIR2','PIE2','IPR2','SPPCON'].forEach(n => reg(n, 0));
+REGS.PR2.reset = 0xFF;
+const BIT_ALIAS = {};
+for (const r in REGS) for (const b in REGS[r].bits) if (REGS[r].bits[b][1] === 1 && !BIT_ALIAS[b] && !REGS[b]) BIT_ALIAS[b] = [r, b];
+
+/* ---------------- Tokenizer ---------------- */
+const OPS = ['<<=','>>=','...','->','++','--','<<','>>','<=','>=','==','!=','&&','||','+=','-=','*=','/=','%=','&=','|=','^='];
+function esc(src, j) {
+  const c = src[j + 1], map = { n: 10, t: 9, r: 13, '\\': 92, "'": 39, '"': 34, a: 7, b: 8, f: 12, v: 11, '?': 63 };
+  if (c === 'x') { const m = /^[0-9a-fA-F]{1,2}/.exec(src.slice(j + 2)); return { v: parseInt(m ? m[0] : '0', 16), end: j + 2 + (m ? m[0].length : 0) }; }
+  if (/[0-7]/.test(c)) { const m = /^[0-7]{1,3}/.exec(src.slice(j + 1)); return { v: parseInt(m[0], 8), end: j + 1 + m[0].length }; }
+  return { v: map[c] ?? c.charCodeAt(0), end: j + 2 };
+}
+function tokenize(src, baseLine) {
+  const toks = []; let i = 0, line = baseLine || 1; const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    if (c === '\n') { line++; i++; continue; }
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\f' || c === '\v') { i++; continue; }
+    if (c === '/' && src[i + 1] === '/') { while (i < n && src[i] !== '\n') i++; continue; }
+    if (c === '/' && src[i + 1] === '*') { i += 2; while (i < n && !(src[i] === '*' && src[i + 1] === '/')) { if (src[i] === '\n') line++; i++; } i += 2; continue; }
+    if (c === '#') {
+      let j = i, txt = '';
+      while (j < n && src[j] !== '\n') {
+        if (src[j] === '\\' && src[j + 1] === '\n') { j += 2; line++; txt += ' '; continue; }
+        if (src[j] === '/' && src[j + 1] === '/') { while (j < n && src[j] !== '\n') j++; break; }
+        if (src[j] === '/' && src[j + 1] === '*') { j += 2; while (j < n && !(src[j] === '*' && src[j + 1] === '/')) { if (src[j] === '\n') line++; j++; } j += 2; txt += ' '; continue; }
+        txt += src[j]; j++;
+      }
+      toks.push({ t: 'pp', v: txt, line }); i = j; continue;
+    }
+    if (/[A-Za-z_]/.test(c)) { let j = i; while (j < n && /\w/.test(src[j])) j++; toks.push({ t: 'id', v: src.slice(i, j), line }); i = j; continue; }
+    if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(src[i + 1] || ''))) {
+      const m = /^(0[xX][0-9a-fA-F]+|0[bB][01]+|\d+\.\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+|\d+)([uUlLfF]*)/.exec(src.slice(i));
+      const s = m[1]; let v, f = false;
+      if (/^0[xX]/.test(s)) v = parseInt(s.slice(2), 16);
+      else if (/^0[bB]/.test(s)) v = parseInt(s.slice(2), 2);
+      else if (/[.eE]/.test(s) || /[fF]/.test(m[2])) { v = parseFloat(s); f = true; }
+      else if (s.length > 1 && s[0] === '0') v = parseInt(s, 8);
+      else v = parseInt(s, 10);
+      if (/[0-9A-Za-z_]/.test(src[i + m[0].length] || '')) throw cerr(line, `Bad number '${src.slice(i, i + m[0].length + 1)}'`);
+      toks.push({ t: 'num', v, f, line }); i += m[0].length; continue;
+    }
+    if (c === "'") {
+      let j = i + 1, ch;
+      if (src[j] === '\\') { const e = esc(src, j); ch = e.v; j = e.end; } else { ch = src.charCodeAt(j); j++; }
+      if (src[j] !== "'") throw cerr(line, 'Bad character literal — use single quotes around one character, e.g. \'A\'');
+      toks.push({ t: 'num', v: ch, f: false, line }); i = j + 1; continue;
+    }
+    if (c === '"') {
+      let j = i + 1; const codes = [];
+      while (j < n && src[j] !== '"') {
+        if (src[j] === '\n') throw cerr(line, 'Missing closing " on string');
+        if (src[j] === '\\') { const e = esc(src, j); codes.push(e.v); j = e.end; } else { codes.push(src.charCodeAt(j)); j++; }
+      }
+      toks.push({ t: 'str', v: codes, line }); i = j + 1; continue;
+    }
+    let op = OPS.find(o => src.startsWith(o, i)); if (!op) op = c;
+    if (!'{}()[];,.<>+-*/%&|^!~?:='.includes(op[0])) throw cerr(line, `Unexpected character '${c}'`);
+    toks.push({ t: 'op', v: op, line }); i += op.length;
+  }
+  toks.push({ t: 'eof', v: '', line });
+  return toks;
+}
+
+/* ---------------- Preprocessor ---------------- */
+function evalConst(toks) {
+  const s = toks.map(t => t.t === 'num' ? String(t.v) : t.v).join(' ');
+  if (!/^[\d\s.+\-*/()eE]+$/.test(s)) return null;
+  try { return Function('return (' + s + ')')(); } catch (e) { return null; }
+}
+function expand(list, macros, hide, depth) {
+  if (depth > 40) throw cerr(list[0] ? list[0].line : 0, 'Macro expansion is too deep (recursive #define?)');
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i];
+    if (t.t === 'id' && macros.has(t.v) && !hide.has(t.v)) {
+      const m = macros.get(t.v), h = new Set(hide); h.add(t.v);
+      if (m.params) {
+        if (!(list[i + 1] && list[i + 1].t === 'op' && list[i + 1].v === '(')) { out.push(t); continue; }
+        let j = i + 2, d = 0; const args = [[]];
+        for (; j < list.length; j++) {
+          const x = list[j];
+          if (x.t === 'op' && x.v === '(') d++;
+          else if (x.t === 'op' && x.v === ')') { if (d === 0) break; d--; }
+          else if (x.t === 'op' && x.v === ',' && d === 0) { args.push([]); continue; }
+          args[args.length - 1].push(x);
+        }
+        if (j >= list.length) throw cerr(t.line, `Unterminated call of macro ${t.v}`);
+        const body = [];
+        for (const b of m.body) {
+          const k = b.t === 'id' ? m.params.indexOf(b.v) : -1;
+          if (k >= 0) body.push(...(args[k] || []).map(x => ({ ...x, line: t.line }))); else body.push({ ...b, line: t.line });
+        }
+        out.push(...expand(body, macros, h, depth + 1)); i = j;
+      } else out.push(...expand(m.body.map(b => ({ ...b, line: t.line })), macros, h, depth + 1));
+    } else out.push(t);
+  }
+  return out;
+}
+function preprocess(toks) {
+  const macros = new Map(); let fosc = null, pbaden = true, hasXc = false; const out = []; const stack = []; let active = true;
+  for (const t of toks) {
+    if (t.t === 'pp') {
+      const m = /^#\s*(\w*)\s*([\s\S]*)$/.exec(t.v); const d = m[1], rest = m[2].trim();
+      if (d === 'ifdef' || d === 'ifndef') { const def = macros.has(rest.split(/\s/)[0]); stack.push(active); active = active && (d === 'ifdef' ? def : !def); continue; }
+      if (d === 'if') { stack.push(active); continue; }
+      if (d === 'else' || d === 'elif') { const parent = stack.length ? stack[stack.length - 1] : true; active = parent && !active; continue; }
+      if (d === 'endif') { active = stack.length ? stack.pop() : true; continue; }
+      if (!active) continue;
+      if (d === 'define') {
+        const dm = /^([A-Za-z_]\w*)(\([^)]*\))?\s*([\s\S]*)$/.exec(rest);
+        if (!dm) throw cerr(t.line, 'Bad #define');
+        const body = tokenize(dm[3], t.line).slice(0, -1).map(x => ({ ...x, line: t.line }));
+        const params = dm[2] ? dm[2].slice(1, -1).split(',').map(s => s.trim()).filter(Boolean) : null;
+        macros.set(dm[1], { params, body });
+        if (dm[1] === '_XTAL_FREQ') { fosc = evalConst(body); if (!fosc) throw cerr(t.line, '_XTAL_FREQ must be a number, e.g. 20000000'); }
+      } else if (d === 'undef') macros.delete(rest);
+      else if (d === 'pragma') { if (/PBADEN\s*=\s*OFF/i.test(rest)) pbaden = false; }
+      else if (d === 'include') { if (/xc\.h|p18f4550\.h|pic18f4550\.h|p18cxxx\.h/i.test(rest)) hasXc = true; }
+      continue;
+    }
+    if (active || t.t === 'eof') out.push(t);
+  }
+  return { toks: expand(out, macros, new Set(), 0), fosc, pbaden, hasXc };
+}
+
+/* ---------------- Parser → JS ---------------- */
+const TYPEWORDS = new Set(['void','char','short','int','long','float','double','unsigned','signed','const','volatile','static','extern','register','bit','__bit','bool','_Bool','uint8_t','uint16_t','uint32_t','int8_t','int16_t','int32_t','struct','union','enum','typedef','near','far','__near','__far','interrupt','__interrupt']);
+const SIZE = { u8: 1, s8: 1, u16: 2, s16: 2, u32: 4, s32: 4, f: 4, b: 1, v: 1 };
+const PREC = { '||': 1, '&&': 2, '|': 3, '^': 4, '&': 5, '==': 6, '!=': 6, '<': 7, '>': 7, '<=': 7, '>=': 7, '<<': 8, '>>': 8, '+': 9, '-': 9, '*': 10, '/': 10, '%': 10 };
+const ASSIGN = ['=','+=','-=','*=','/=','%=','&=','|=','^=','<<=','>>='];
+const BUILTINS = new Set(['__delay_ms','__delay_us','printf','sprintf','putch','strlen','abs','NOP','Nop','CLRWDT','ClrWdt','SLEEP','ei','di']);
+const Y = 'if(__y())await __B.yld();';
+const W = {
+  u8: x => x & 255, s8: x => (x << 24) >> 24, u16: x => x & 65535, s16: x => (x << 16) >> 16,
+  u32: x => x >>> 0, s32: x => x | 0, b: x => (x ? 1 : 0)
+};
+const CB = { idiv: (a, b) => Math.trunc(a / b), imod: (a, b) => a % b };
+
+class Parser {
+  constructor(pp) {
+    this.t = pp.toks; this.p = 0; this.pp = pp; this.funcs = new Map(); this.called = new Map();
+    this.isrs = []; this.scopes = []; this.g = new Map(); this.statics = []; this.fname = null; this.fret = null; this.wasDef = false;
+  }
+  get cur() { return this.t[this.p]; }
+  next() { return this.t[this.p++]; }
+  is(v) { const c = this.cur; return (c.t === 'op' || c.t === 'id') && c.v === v; }
+  accept(v) { if (this.is(v)) { this.p++; return true; } return false; }
+  desc(t) { return t.t === 'eof' ? 'end of file' : t.t === 'str' ? 'a string' : String(t.v); }
+  expect(v) {
+    if (this.accept(v)) return;
+    const prev = this.t[this.p - 1];
+    if (v === ';' && prev) throw cerr(prev.line, `Missing ';' after '${this.desc(prev)}'`);
+    throw cerr(this.cur.line, `Expected '${v}' but found '${this.desc(this.cur)}'`);
+  }
+  lookup(n) { for (let i = this.scopes.length - 1; i >= 0; i--) { const s = this.scopes[i].get(n); if (s) return s; } return this.g.get(n); }
+  declare(n, sym, line) {
+    const sc = this.scopes.length ? this.scopes[this.scopes.length - 1] : this.g;
+    if (sc.has(n)) throw cerr(line, `'${n}' is declared twice`);
+    if (REGS[n]) throw cerr(line, `'${n}' is a PIC register name — choose another variable name`);
+    sc.set(n, sym);
+  }
+  isTypeAt(i) { const t = this.t[i]; return t && t.t === 'id' && TYPEWORDS.has(t.v) && !this.lookup(t.v); }
+  parseType() {
+    let uns = null, core = null, longs = 0, short = false, isStatic = false, isConst = false, isr = false, any = false;
+    for (;;) {
+      const c = this.cur; if (c.t !== 'id') break; const v = c.v;
+      if (v === 'unsigned') uns = true; else if (v === 'signed') uns = false;
+      else if (v === 'const') isConst = true; else if (v === 'static') isStatic = true;
+      else if (['volatile','extern','register','near','far','__near','__far','high_priority','low_priority'].includes(v)) {}
+      else if (v === 'long') longs++; else if (v === 'short') short = true;
+      else if (['char','int','float','double','void','bit','__bit','bool','_Bool','uint8_t','uint16_t','uint32_t','int8_t','int16_t','int32_t'].includes(v)) core = v;
+      else if (v === 'interrupt' || v === '__interrupt') {
+        isr = true; this.p++;
+        if (this.is('(')) { let d = 0; do { if (this.is('(')) d++; else if (this.is(')')) d--; this.p++; } while (d > 0 && this.cur.t !== 'eof'); }
+        any = true; continue;
+      }
+      else if (['struct','union','enum','typedef'].includes(v)) throw cerr(c.line, `'${v}' is not supported by this simulator — use plain variables, arrays and #define`);
+      else break;
+      any = true; this.p++;
+    }
+    if (!any) return null;
+    let base;
+    if (core === 'float' || core === 'double') base = 'f';
+    else if (core === 'void') base = 'v';
+    else if (core === 'bit' || core === '__bit' || core === 'bool' || core === '_Bool') base = 'b';
+    else if (core && core.endsWith('_t')) base = { uint8_t: 'u8', uint16_t: 'u16', uint32_t: 'u32', int8_t: 's8', int16_t: 's16', int32_t: 's32' }[core];
+    else if (core === 'char') base = uns === false ? 's8' : 'u8';
+    else if (longs) base = uns ? 'u32' : 's32';
+    else base = uns ? 'u16' : 's16';
+    return { base, isStatic, isConst, isr };
+  }
+  wrapTy(ty, code) {
+    if (!ty || ty.ptr || ty.arr || ty.base === 'v') return code;
+    if (ty.base === 'f') return `(+(${code}))`;
+    return `__W.${ty.base}(${code})`;
+  }
+  program() {
+    const parts = [];
+    while (this.cur.t !== 'eof') {
+      if (this.accept(';')) continue;
+      const startLine = this.cur.line;
+      const ty = this.parseType();
+      if (!ty) {
+        const c = this.cur;
+        if (c.t === 'id' && this.t[this.p + 1] && this.t[this.p + 1].v === '(') throw cerr(c.line, `Function '${c.v}' needs a return type, e.g. void ${c.v}(void)`);
+        throw cerr(c.line, `Unexpected '${this.desc(c)}' outside a function`);
+      }
+      const frags = [];
+      do {
+        let ptr = 0; while (this.accept('*')) { ptr++; while (this.accept('const') || this.accept('volatile')); }
+        const nt = this.next(); if (nt.t !== 'id') throw cerr(nt.line, `Expected a name but found '${this.desc(nt)}'`);
+        if (this.is('(')) { const f = this.funcDecl(ty, ptr, nt); if (f) parts.push(f); if (this.wasDef) break; }
+        else { const f = this.varDecl(ty, ptr, nt); if (f) frags.push(f); }
+      } while (this.accept(','));
+      if (frags.length) parts.push('let ' + frags.join(',') + ';');
+      if (!this.wasDef) this.expect(';');
+      this.wasDef = false; void startLine;
+    }
+    for (const [n, line] of this.called) if (!this.funcs.has(n) || !this.funcs.get(n).defined) throw cerr(line, `Function '${n}' is called but never defined`);
+    const main = this.funcs.get('main');
+    if (!main || !main.defined) throw cerr(1, 'No main() function found — every program needs void main(void) { ... }');
+    return `"use strict";let __t;\n${this.statics.join('\n')}\n${parts.join('\n')}\nreturn {main:f_main,isrs:[${this.isrs.join(',')}]};`;
+  }
+  funcDecl(ty, ptr, nt) {
+    this.expect('(');
+    const params = [];
+    if (this.is('void') && this.t[this.p + 1].v === ')') this.p++;
+    else while (!this.is(')')) {
+      if (this.accept('...')) break;
+      const pt = this.parseType(); if (!pt) throw cerr(this.cur.line, `Expected a parameter type but found '${this.desc(this.cur)}'`);
+      let pp = 0; while (this.accept('*')) { pp++; while (this.accept('const')); }
+      let pname = null; if (this.cur.t === 'id') pname = this.next().v;
+      let isArr = false; if (this.accept('[')) { while (!this.accept(']')) this.p++; isArr = true; }
+      params.push({ name: pname, ty: { base: pt.base, ptr: pp > 0 || isArr } });
+      if (!this.accept(',')) break;
+    }
+    this.expect(')');
+    const name = nt.v;
+    const info = this.funcs.get(name) || { name, ret: { base: ty.base, ptr: ptr > 0 }, defined: false, n: params.length };
+    this.funcs.set(name, info);
+    this.wasDef = true;
+    if (this.accept(';')) return '';
+    if (!this.is('{')) throw cerr(this.cur.line, `Expected '{' to start the body of ${name}()`);
+    if (info.defined) throw cerr(nt.line, `Function '${name}' is defined twice`);
+    if (BUILTINS.has(name) && name !== 'putch') throw cerr(nt.line, `'${name}' is a built-in function name`);
+    info.defined = true;
+    if (ty.isr) this.isrs.push('f_' + name);
+    this.fname = name; this.fret = { base: ty.base, ptr: ptr > 0 };
+    this.scopes = [new Map()];
+    const pre = [];
+    for (const p of params) {
+      if (!p.name) continue;
+      this.scopes[0].set(p.name, { js: 'v_' + p.name, ty: p.ty });
+      if (!p.ty.ptr && p.ty.base !== 'v') pre.push(`v_${p.name}=${this.wrapTy(p.ty, 'v_' + p.name)};`);
+    }
+    const body = this.block(false);
+    this.scopes = []; this.fname = null;
+    return `async function f_${name}(${params.filter(p => p.name).map(p => 'v_' + p.name).join(',')}){let __t;${pre.join('')}${body}}`;
+  }
+  varDecl(ty, ptr, nt) {
+    const name = nt.v;
+    if (ty.base === 'v' && !ptr) throw cerr(nt.line, `Variable '${name}' cannot be void`);
+    let arr = false, len = null;
+    if (this.accept('[')) {
+      arr = true;
+      if (!this.is(']')) { const e = this.ternary(); len = this.constEval(e, nt.line); }
+      this.expect(']');
+      if (this.is('[')) throw cerr(nt.line, 'Two-dimensional arrays are not supported in the simulator');
+    }
+    const sty = { base: ty.base, ptr: ptr > 0, arr, len };
+    let init;
+    if (this.accept('=')) {
+      if (arr) {
+        if (this.cur.t === 'str') { let codes = this.next().v; while (this.cur.t === 'str') codes = codes.concat(this.next().v); if (len == null) sty.len = codes.length + 1; init = `__B.arr(${sty.len},${JSON.stringify(codes.concat(0))})`; }
+        else {
+          this.expect('{'); const items = [];
+          while (!this.is('}')) { items.push(this.wrapTy({ base: ty.base }, this.assign().c)); if (!this.accept(',')) break; }
+          this.expect('}'); if (len == null) sty.len = items.length;
+          init = `__B.arr(${sty.len},[${items.join(',')}])`;
+        }
+      } else { const e = this.assign(); init = this.wrapTy(sty, e.c); }
+    } else init = arr ? `__B.arr(${len == null ? 0 : len},[])` : (sty.ptr ? 'null' : '0');
+    if (arr && sty.len == null) throw cerr(nt.line, `Array '${name}' needs a size, e.g. ${name}[8]`);
+    const isStatic = this.fname && ty.isStatic;
+    const js = isStatic ? `s_${this.fname}_${name}` : 'v_' + name;
+    this.declare(name, { js, ty: sty, isConst: ty.isConst }, nt.line);
+    if (isStatic) { this.statics.push(`let ${js}=${init};`); return null; }
+    return `${js}=${init}`;
+  }
+  constEval(e, line) {
+    if (!e.k) throw cerr(line, 'Array size must be a constant number');
+    try { return Function('__B', '__W', 'return ' + e.c)(CB, W) | 0; } catch (x) { throw cerr(line, 'Array size must be a constant number'); }
+  }
+  block(push) {
+    this.expect('{'); if (push !== false) this.scopes.push(new Map());
+    const out = [];
+    while (!this.is('}')) { if (this.cur.t === 'eof') throw cerr(this.cur.line, "Missing '}' — check that every { has a matching }"); out.push(this.statement()); }
+    this.p++; if (push !== false) this.scopes.pop();
+    return '{' + out.join('\n') + '}';
+  }
+  sub() { if (this.is('{')) return this.block(true); this.scopes.push(new Map()); const s = this.statement(); this.scopes.pop(); return '{' + s + '}'; }
+  localDecl() {
+    const ty = this.parseType(); const frags = [];
+    do {
+      let ptr = 0; while (this.accept('*')) { ptr++; while (this.accept('const')); }
+      const nt = this.next(); if (nt.t !== 'id') throw cerr(nt.line, `Expected a variable name but found '${this.desc(nt)}'`);
+      if (this.is('(')) throw cerr(nt.line, `Functions must be defined outside other functions ('${nt.v}')`);
+      const f = this.varDecl(ty, ptr, nt); if (f) frags.push(f);
+    } while (this.accept(','));
+    return frags.length ? 'let ' + frags.join(',') : '';
+  }
+  statement() {
+    const t = this.cur, L = `__B.L=${t.line};`;
+    if (this.is('{')) return this.block(true);
+    if (this.accept(';')) return ';';
+    if (t.t === 'id') {
+      switch (t.v) {
+        case 'if': { this.p++; this.expect('('); const c = this.expr(); this.expect(')'); let s = `${L}if(${c.c})${this.sub()}`; if (this.accept('else')) s += `else ${this.sub()}`; return s; }
+        case 'while': { this.p++; this.expect('('); const c = this.expr(); this.expect(')'); return `${L}while(${c.c}){${Y}${this.sub()}}`; }
+        case 'do': { this.p++; const b = this.sub(); this.expect('while'); this.expect('('); const c = this.expr(); this.expect(')'); this.expect(';'); return `${L}do{${Y}${b}}while(${c.c});`; }
+        case 'for': {
+          this.p++; this.expect('('); this.scopes.push(new Map());
+          let init = ''; if (this.isTypeAt(this.p)) init = this.localDecl(); else if (!this.is(';')) init = this.expr().c;
+          this.expect(';'); const c = this.is(';') ? '1' : this.expr().c; this.expect(';');
+          const inc = this.is(')') ? '' : this.expr().c; this.expect(')');
+          const b = this.sub(); this.scopes.pop();
+          return `${L}for(${init};${c};${inc}){${Y}${b}}`;
+        }
+        case 'switch': { this.p++; this.expect('('); const c = this.expr(); this.expect(')'); return `${L}switch(Number(${c.c}))${this.block(true)}`; }
+        case 'case': { this.p++; const e = this.ternary(); this.expect(':'); return `case ${e.c}:`; }
+        case 'default': this.p++; this.expect(':'); return 'default:';
+        case 'break': this.p++; this.expect(';'); return 'break;';
+        case 'continue': this.p++; this.expect(';'); return 'continue;';
+        case 'return': {
+          this.p++; if (this.accept(';')) return `${L}return;`;
+          const e = this.expr(); this.expect(';'); return `${L}return ${this.wrapTy(this.fret, e.c)};`;
+        }
+        case 'goto': throw cerr(t.line, "'goto' is not supported — use loops and break instead");
+      }
+      if (this.isTypeAt(this.p)) { const s = this.localDecl(); this.expect(';'); return s ? L + s + ';' : ';'; }
+    }
+    const e = this.expr(); this.expect(';'); return `${L}${e.c};`;
+  }
+  expr() { let e = this.assign(); while (this.accept(',')) { const r = this.assign(); e = { c: `(${e.c},${r.c})`, f: r.f, ptr: r.ptr, base: r.base, k: e.k && r.k }; } return e; }
+  assign() {
+    const Lx = this.ternary(); const t = this.cur;
+    if (t.t === 'op' && ASSIGN.includes(t.v)) {
+      this.p++;
+      if (!Lx.lv) throw cerr(t.line, "The left side of '" + t.v + "' cannot be assigned to");
+      if (Lx.lv.isConst) throw cerr(t.line, `'${Lx.lv.name || 'value'}' is const and cannot be changed`);
+      const R = this.assign();
+      const val = t.v === '=' ? R : this.binop(t.v.slice(0, -1), Lx, R, t.line);
+      return { c: this.store(Lx.lv, val), f: Lx.f, ptr: Lx.ptr, base: Lx.base };
+    }
+    return Lx;
+  }
+  store(lv, v) {
+    const w = this.wrapTy(lv.ty, v.c);
+    switch (lv.kind) {
+      case 'var': return `(${lv.js}=${w})`;
+      case 'sfr': return `(${lv.js}=${v.c})`;
+      case 'idx': return lv.ptr ? `__B.st(${lv.a},${lv.i},${w})` : `(${lv.a}[${lv.i}]=${w})`;
+      case 'deref': return `__B.st(${lv.a},0,${w})`;
+    }
+  }
+  ternary() {
+    const c = this.binary(1);
+    if (this.accept('?')) { const a = this.expr(); this.expect(':'); const b = this.ternary(); return { c: `(${c.c}?${a.c}:${b.c})`, f: a.f || b.f, ptr: a.ptr || b.ptr, base: a.base, k: c.k && a.k && b.k }; }
+    return c;
+  }
+  binary(minP) {
+    let Lx = this.unary();
+    for (;;) { const t = this.cur; if (t.t !== 'op') break; const p = PREC[t.v]; if (!p || p < minP) break; this.p++; const R = this.binary(p + 1); Lx = this.binop(t.v, Lx, R, t.line); }
+    return Lx;
+  }
+  binop(op, Lx, R, line) {
+    const f = Lx.f || R.f, k = Lx.k && R.k, a = Lx.c, b = R.c, lp = Lx.ptr || Lx.arr, rp = R.ptr || R.arr;
+    switch (op) {
+      case '+': if (lp) return { c: `__B.padd(${a},${b})`, ptr: true, base: Lx.base }; if (rp) return { c: `__B.padd(${b},${a})`, ptr: true, base: R.base }; return { c: `(${a}+${b})`, f, k };
+      case '-': if (lp && !rp) return { c: `__B.padd(${a},-(${b}))`, ptr: true, base: Lx.base }; return { c: `(${a}-${b})`, f, k };
+      case '*': return { c: `(${a}*${b})`, f, k };
+      case '/': return f ? { c: `(${a}/${b})`, f, k } : { c: `__B.idiv(${a},${b})`, k };
+      case '%': if (f) throw cerr(line, "'%' needs whole-number (integer) operands"); return { c: `__B.imod(${a},${b})`, k };
+      case '<<': case '>>': case '&': case '|': case '^': if (f) throw cerr(line, `'${op}' needs integer operands, not float`); return { c: `(${a}${op}${b})`, k };
+      case '<': case '>': case '<=': case '>=': case '==': case '!=': return { c: `(+(${a}${op}${b}))`, k };
+      case '&&': case '||': return { c: `(+!!(${a}${op}${b}))`, k };
+    }
+    throw cerr(line, `Unknown operator ${op}`);
+  }
+  unary() {
+    const t = this.cur;
+    if (t.t === 'op') {
+      switch (t.v) {
+        case '-': { this.p++; const e = this.unary(); return { c: `(-(${e.c}))`, f: e.f, k: e.k }; }
+        case '+': { this.p++; const e = this.unary(); return { c: `(+(${e.c}))`, f: e.f, k: e.k }; }
+        case '!': { this.p++; const e = this.unary(); return { c: `(+!(${e.c}))`, k: e.k }; }
+        case '~': { this.p++; const e = this.unary(); if (e.f) throw cerr(t.line, "'~' needs an integer operand"); return { c: `(~(${e.c}))`, k: e.k }; }
+        case '++': case '--': {
+          this.p++; const e = this.unary(); if (!e.lv) throw cerr(t.line, `Operand of ${t.v} must be a variable`);
+          const d = t.v === '++' ? '+' : '-';
+          if (e.ptr) return { c: this.store(e.lv, { c: `__B.padd(${e.c},${d}1)` }), ptr: true, base: e.base };
+          return { c: this.store(e.lv, { c: `(${e.c}${d}1)` }), f: e.f };
+        }
+        case '*': {
+          this.p++; const e = this.unary(); if (!(e.ptr || e.arr)) throw cerr(t.line, "'*' can only be used on a pointer");
+          const elem = { base: e.base || 'u8' };
+          return { c: `__B.ld(${e.c},0)`, lv: { kind: 'deref', a: e.c, ty: elem }, base: elem.base, f: elem.base === 'f' };
+        }
+        case '&': {
+          this.p++; const e = this.unary();
+          if (e.lv && e.lv.kind === 'idx') return { c: `__B.padd(${e.lv.a},${e.lv.i})`, ptr: true, base: e.lv.ty.base };
+          if (e.arr) return e;
+          throw cerr(t.line, "The simulator supports '&' only on array elements, e.g. &buf[0]");
+        }
+        case '(':
+          if (this.isTypeAt(this.p + 1)) {
+            this.p++; const ty = this.parseType(); let ptr = 0; while (this.accept('*')) ptr++; this.expect(')');
+            const e = this.unary();
+            if (ptr) return { ...e, lv: null, ptr: true, base: ty.base };
+            if (ty.base === 'f') return { c: `(+(${e.c}))`, f: true, k: e.k };
+            if (ty.base === 'v') return { c: e.c };
+            return { c: `__W.${ty.base}(${e.c})`, k: e.k };
+          }
+      }
+    }
+    if (t.t === 'id' && t.v === 'sizeof') {
+      this.p++;
+      if (this.is('(') && this.isTypeAt(this.p + 1)) { this.p++; const ty = this.parseType(); let ptr = 0; while (this.accept('*')) ptr++; this.expect(')'); return { c: String(ptr ? 2 : SIZE[ty.base]), k: true }; }
+      const e = this.unary();
+      return { c: String(e.arr && e.len != null ? e.len * SIZE[e.base] : e.ptr ? 2 : (SIZE[e.base] || 2)), k: true };
+    }
+    return this.postfix();
+  }
+  postfix() {
+    let e = this.primary();
+    for (;;) {
+      const t = this.cur;
+      if (this.is('[')) {
+        this.p++; const i = this.expr(); this.expect(']');
+        if (!(e.ptr || e.arr)) throw cerr(t.line, 'Only arrays and pointers can be indexed with [ ]');
+        const elem = { base: e.base }, viaPtr = !!e.ptr;
+        e = { c: viaPtr ? `__B.ld(${e.c},${i.c})` : `(${e.c}[${i.c}]??0)`, lv: { kind: 'idx', a: e.c, i: i.c, ptr: viaPtr, ty: elem, isConst: e.isConstArr, name: e.name }, base: elem.base, f: elem.base === 'f' };
+        continue;
+      }
+      if (this.is('(')) {
+        if (!e.call) throw cerr(t.line, 'Only named functions can be called');
+        this.p++; const args = [];
+        while (!this.is(')')) { args.push(this.assign()); if (!this.accept(',')) break; }
+        this.expect(')'); e = this.call(e.call, args, t.line); continue;
+      }
+      if (this.is('.')) {
+        this.p++; const m = this.next();
+        if (!e.bitsOf) throw cerr(t.line, "'.' is only supported on register bit fields such as PORTBbits.RB0");
+        if (!REGS[e.bitsOf].bits[m.v]) throw cerr(m.line, `${e.bitsOf}bits has no bit called '${m.v}'`);
+        const js = `__S.${e.bitsOf}bits.${m.v}`; e = { c: js, lv: { kind: 'sfr', js } }; continue;
+      }
+      if (this.is('->')) throw cerr(t.line, "'->' (structs) is not supported by this simulator");
+      if (this.is('++') || this.is('--')) {
+        this.p++; if (!e.lv) throw cerr(t.line, `Operand of ${t.v} must be a variable`);
+        if (e.lv.isConst) throw cerr(t.line, `'${e.lv.name}' is const and cannot be changed`);
+        const d = t.v === '++' ? '+' : '-';
+        const upd = e.ptr ? { c: `__B.padd(__t,${d}1)` } : { c: `(__t${d}1)` };
+        e = { c: `(__t=${e.c},${this.store(e.lv, upd)},__t)`, f: e.f, ptr: e.ptr, base: e.base }; continue;
+      }
+      break;
+    }
+    if (e.call) throw cerr(this.cur.line, `'${e.call.user || e.call.builtin}' is a function — call it with ( )`);
+    if (e.bitsOf) throw cerr(this.cur.line, `Use ${e.bitsOf}bits.<bit name>, e.g. a single bit of ${e.bitsOf}`);
+    return e;
+  }
+  primary() {
+    const t = this.next();
+    if (t.t === 'num') return { c: String(t.v), f: t.f, k: true };
+    if (t.t === 'str') { let codes = t.v; while (this.cur.t === 'str') codes = codes.concat(this.next().v); return { c: `__B.str(${JSON.stringify(codes)})`, arr: true, base: 'u8', len: codes.length + 1 }; }
+    if (t.t === 'op' && t.v === '(') { const e = this.expr(); this.expect(')'); return { ...e, c: `(${e.c})` }; }
+    if (t.t === 'id') {
+      const n = t.v, sym = this.lookup(n);
+      if (sym) {
+        const ty = sym.ty;
+        return { c: sym.js, lv: ty.arr ? null : { kind: 'var', js: sym.js, ty, isConst: sym.isConst, name: n }, ptr: ty.ptr, arr: ty.arr, base: ty.base, len: ty.len, f: !ty.ptr && !ty.arr && ty.base === 'f', isConstArr: sym.isConst && ty.arr, name: n };
+      }
+      if (this.is('(')) { if (BUILTINS.has(n) && !(n === 'putch' && this.funcs.has('putch'))) return { call: { builtin: n } }; return { call: { user: n } }; }
+      if (REGS[n]) return { c: `__S.${n}`, lv: { kind: 'sfr', js: `__S.${n}` } };
+      const bm = /^(\w+)bits$/.exec(n); if (bm && REGS[bm[1]]) return { bitsOf: bm[1] };
+      if (BIT_ALIAS[n]) { const [r, b] = BIT_ALIAS[n]; const js = `__S.${r}bits.${b}`; return { c: js, lv: { kind: 'sfr', js } }; }
+      if (n === '_XTAL_FREQ') throw cerr(t.line, '_XTAL_FREQ is not defined — add #define _XTAL_FREQ 20000000');
+      if (TYPEWORDS.has(n)) throw cerr(t.line, `Unexpected type '${n}' here`);
+      throw cerr(t.line, `'${n}' is not declared${/^[A-Z0-9_]+$/.test(n) ? ' (not a simulated register or #define either)' : ''}`);
+    }
+    throw cerr(t.line, `Unexpected '${this.desc(t)}'`);
+  }
+  call(tg, args, line) {
+    const A = args.map(a => a.c);
+    if (tg.user) {
+      const n = tg.user; if (!this.called.has(n)) this.called.set(n, line);
+      const fi = this.funcs.get(n);
+      if (fi && fi.n !== args.length && fi.defined) throw cerr(line, `${n}() expects ${fi.n} argument${fi.n === 1 ? '' : 's'} but got ${args.length}`);
+      const ret = fi ? fi.ret : { base: 's16' };
+      return { c: `(await f_${n}(${A.join(',')}))`, f: ret.base === 'f' && !ret.ptr, ptr: ret.ptr, base: ret.base };
+    }
+    const b = tg.builtin;
+    switch (b) {
+      case '__delay_ms': case '__delay_us':
+        if (this.pp.fosc == null) throw cerr(line, `${b}() needs _XTAL_FREQ — add #define _XTAL_FREQ 20000000 near the top`);
+        if (args.length !== 1) throw cerr(line, `${b}() takes one argument`);
+        if (!args[0].k) throw cerr(line, `XC8 requires a constant in ${b}(), e.g. ${b}(500). For a variable delay, call ${b}(1) inside a loop.`);
+        return { c: `(await __B.${b === '__delay_ms' ? 'dms' : 'dus'}(${A[0]}))` };
+      case 'printf': if (!args.length) throw cerr(line, 'printf() needs a format string'); return { c: `(await __B.printf((typeof f_putch==='function'?f_putch:null),${A.join(',')}))` };
+      case 'sprintf': return { c: `__B.sprintf(${A.join(',')})` };
+      case 'putch': return { c: `__B.putch(${A[0]})` };
+      case 'strlen': return { c: `__B.strlen(${A[0]})` };
+      case 'abs': return { c: `Math.abs(${A[0]})`, k: args[0] && args[0].k };
+      case 'ei': return { c: '(__S.INTCONbits.GIE=1)' };
+      case 'di': return { c: '(__S.INTCONbits.GIE=0)' };
+      default: return { c: '0' };
+    }
+  }
+}
+
+
+/* ---------- stand-ins for the lab header files (lcd.h, timer0.h, usart.h, pwm.h) ---------- */
+const LIBS = {
+'lcd.h': `#define _LCD_FIRST_ROW 0x80
+#define _LCD_2ND_ROW 0xC0
+#define _LCD_SECOND_ROW 0xC0
+#define _LCD_CLEAR 0x01
+#define _LCD_RETURN_HOME 0x02
+#define _LCD_CURSOR_OFF 0x0C
+#define _LCD_UNDERLINE_ON 0x0E
+#define _LCD_CURSOR_ON 0x0E
+#define _LCD_BLINK_CURSOR_ON 0x0F
+#define _LCD_MOVE_CURSOR_LEFT 0x10
+#define _LCD_MOVE_CURSOR_RIGHT 0x14
+#define _LCD_TURN_ON 0x0C
+#define _LCD_TURN_OFF 0x08
+#define _LCD_SHIFT_LEFT 0x18
+#define _LCD_SHIFT_RIGHT 0x1C
+#define CMD_GOTO 0x80
+void Lcd_Cmd(unsigned char uc_config) {
+    LATAbits.LATA2 = 0; LATD = uc_config;
+    LATAbits.LATA3 = 1; __delay_us(2); LATAbits.LATA3 = 0;
+    if (uc_config < 4) __delay_ms(2); else __delay_us(50);
+}
+void Lcd_Chr_Cp(char c) {
+    LATAbits.LATA2 = 1; LATD = c;
+    LATAbits.LATA3 = 1; __delay_us(2); LATAbits.LATA3 = 0;
+    __delay_us(50);
+}
+void Lcd_Out(const char *csz_string) { while (*csz_string) Lcd_Chr_Cp(*csz_string++); }
+void Lcd_Init(void) {
+    TRISAbits.TRISA1 = 0; TRISAbits.TRISA2 = 0; TRISAbits.TRISA3 = 0; TRISD = 0;
+    LATAbits.LATA1 = 1;
+    __delay_ms(20);
+    Lcd_Cmd(0x38); Lcd_Cmd(0x0C); Lcd_Cmd(0x06); Lcd_Cmd(0x01);
+}`,
+'timer0.h': `#define _TIMER0_H
+void t0_init(void) {
+    T0CONbits.T08BIT = 0;
+    T0CONbits.T0CS = 1;
+    T0CONbits.T0SE = 1;
+    T0CONbits.PSA = 1;
+    TMR0H = 0x00;
+    TMR0L = 0x00;
+    INTCONbits.TMR0IF = 0;
+    INTCONbits.TMR0IE = 1;
+    INTCONbits.GIE = 1;
+    T0CONbits.TMR0ON = 1;
+}
+unsigned int enc_value(void) { unsigned char lo = TMR0L; return ((unsigned int)TMR0H << 8) | lo; }
+void set_encoder(unsigned int value) { TMR0H = (value >> 8) & 0xFF; TMR0L = (unsigned char)(value & 0xFF); }
+void t0_isr(void) { INTCONbits.TMR0IF = 0; }`,
+'usart.h': `#define _USART_H
+#define _XTAL_FREQ 20000000
+void usart_init(int USART_BAUD) {
+    char dummy = 0;
+    TXSTAbits.BRGH = 0;
+    BAUDCONbits.BRG16 = 1;
+    SPBRGH = ((_XTAL_FREQ / 16 / USART_BAUD) - 1) / 256;
+    SPBRG = ((_XTAL_FREQ / 16 / USART_BAUD) - 1) % 256;
+    RCSTAbits.SPEN = 1;
+    RCSTAbits.CREN = 1;
+    TXSTAbits.TXEN = 1;
+    dummy = RCREG;
+    dummy = RCREG;
+}
+void usart_tx(char uc_data) { while (PIR1bits.TXIF == 0); TXREG = uc_data; }
+char usart_rx(void) {
+    if (RCSTAbits.OERR == 1) { RCSTAbits.CREN = 0; RCSTAbits.CREN = 1; }
+    while (PIR1bits.RCIF == 0);
+    return RCREG;
+}
+void usart_wtext(char *cs_string) { while (*cs_string != 0) { usart_tx(*cs_string); cs_string++; } }`,
+'pwm.h': `#define IN1 LATBbits.LATB4
+#define IN2 LATBbits.LATB5
+void pwm_init(void) {
+    TRISCbits.TRISC2 = 0;
+    PR2 = 0xFF;
+    T2CON = 0b00000101;
+    CCPR1L = 0;
+    CCP1CON = 0b00001100;
+}
+void pwm_set_DC(unsigned char duty) {
+    unsigned int v = (unsigned int)duty * 1023 / 100;
+    if (v > 1023) v = 1023;
+    CCPR1L = v >> 2;
+    CCP1CON = (CCP1CON & 0xCF) | ((v & 3) << 4);
+}`
+};
+function withLibs(toks) {
+  const out = [], seen = new Set();
+  for (const t of toks) {
+    if (t.t === 'pp') { const m = /^#\s*include\s*["“”]([^"“”]+)["“”]/.exec(t.v);
+      if (m) { const n = m[1].trim().toLowerCase();
+        if (!LIBS[n]) throw cerr(t.line, `The simulator provides lcd.h, timer0.h, usart.h and pwm.h; "${m[1]}" is not available here`);
+        if (!seen.has(n)) { seen.add(n); out.push(...tokenize(LIBS[n]).slice(0, -1).map(x => ({ ...x, line: t.line }))); }
+        continue; } }
+    out.push(t);
+  }
+  return out;
+}
+
+function compile(src) {
+  const pp = preprocess(withLibs(tokenize(src)));
+  const P = new Parser(pp);
+  const js = P.program();
+  let factory;
+  try { factory = new Function('__S', '__B', '__W', '__y', js); }
+  catch (e) { throw cerr(0, 'Internal translation error: ' + e.message); }
+  return { factory, js, fosc: pp.fosc || 20e6, pbaden: pp.pbaden, hasXc: pp.hasXc, isrCount: P.isrs.length };
+}
+
+/* ---------------- PIC18 assembler (pic-as / MPLAB X subset) ---------------- */
+const ADDR = { PORTA:0xF80, PORTB:0xF81, PORTC:0xF82, PORTD:0xF83, PORTE:0xF84, LATA:0xF89, LATB:0xF8A, LATC:0xF8B, LATD:0xF8C, LATE:0xF8D,
+  TRISA:0xF92, TRISB:0xF93, TRISC:0xF94, TRISD:0xF95, TRISE:0xF96, OSCTUNE:0xF9B, PIE1:0xF9D, PIR1:0xF9E, IPR1:0xF9F, PIE2:0xFA0, PIR2:0xFA1, IPR2:0xFA2,
+  EECON1:0xFA6, EECON2:0xFA7, EEDATA:0xFA8, EEADR:0xFA9, RCSTA:0xFAB, TXSTA:0xFAC, TXREG:0xFAD, RCREG:0xFAE, SPBRG:0xFAF, SPBRGH:0xFB0,
+  T3CON:0xFB1, TMR3L:0xFB2, TMR3H:0xFB3, CMCON:0xFB4, CVRCON:0xFB5, ECCP1AS:0xFB6, ECCP1DEL:0xFB7, BAUDCON:0xFB8, CCP2CON:0xFBA, CCPR2L:0xFBB, CCPR2H:0xFBC,
+  CCP1CON:0xFBD, CCPR1L:0xFBE, CCPR1H:0xFBF, ADCON2:0xFC0, ADCON1:0xFC1, ADCON0:0xFC2, ADRESL:0xFC3, ADRESH:0xFC4, SSPCON2:0xFC5, SSPCON1:0xFC6,
+  SSPSTAT:0xFC7, SSPADD:0xFC8, SSPBUF:0xFC9, T2CON:0xFCA, PR2:0xFCB, TMR2:0xFCC, T1CON:0xFCD, TMR1L:0xFCE, TMR1H:0xFCF, RCON:0xFD0, WDTCON:0xFD1,
+  HLVDCON:0xFD2, OSCCON:0xFD3, T0CON:0xFD5, TMR0L:0xFD6, TMR0H:0xFD7, STATUS:0xFD8, FSR2L:0xFD9, FSR2H:0xFDA, PLUSW2:0xFDB, PREINC2:0xFDC,
+  POSTDEC2:0xFDD, POSTINC2:0xFDE, INDF2:0xFDF, BSR:0xFE0, FSR1L:0xFE1, FSR1H:0xFE2, PLUSW1:0xFE3, PREINC1:0xFE4, POSTDEC1:0xFE5, POSTINC1:0xFE6,
+  INDF1:0xFE7, WREG:0xFE8, FSR0L:0xFE9, FSR0H:0xFEA, PLUSW0:0xFEB, PREINC0:0xFEC, POSTDEC0:0xFED, POSTINC0:0xFEE, INDF0:0xFEF, INTCON3:0xFF0,
+  INTCON2:0xFF1, INTCON:0xFF2, PRODL:0xFF3, PRODH:0xFF4, TABLAT:0xFF5, TBLPTRL:0xFF6, TBLPTRH:0xFF7, TBLPTRU:0xFF8, PCL:0xFF9, PCLATH:0xFFA,
+  PCLATU:0xFFB, STKPTR:0xFFC, TOSL:0xFFD, TOSH:0xFFE, TOSU:0xFFF, SPPDATA:0xF62, SPPCFG:0xF63, SPPEPS:0xF64, SPPCON:0xF65, UFRML:0xF66, UFRMH:0xF67,
+  UIR:0xF68, UIE:0xF69, UEIR:0xF6A, UEIE:0xF6B, USTAT:0xF6C, UCON:0xF6D, UADDR:0xF6E, UCFG:0xF6F };
+const SFR_NAME = []; for (const n in REGS) if (ADDR[n] != null) SFR_NAME[ADDR[n]] = n;
+const STATUS_BITS = { C:0, DC:1, Z:2, OV:3, N:4 };
+function bitInfo(name) {
+  if (STATUS_BITS[name] != null) return ['STATUS', STATUS_BITS[name]];
+  for (const r in REGS) { const b = REGS[r].bits[name]; if (b && b[1] === 1) return [r, b[0]]; }
+  return null;
+}
+const MN = {};
+'addwf addwfc andwf comf decf decfsz dcfsnz incf incfsz infsnz iorwf movf rlcf rlncf rrcf rrncf subfwb subwf subwfb swapf xorwf'.split(' ').forEach(m => MN[m] = 'fda');
+'clrf cpfseq cpfsgt cpfslt movwf mulwf negf setf tstfsz'.split(' ').forEach(m => MN[m] = 'fa');
+'bcf bsf btfsc btfss btg'.split(' ').forEach(m => MN[m] = 'fba');
+'bc bn bnc bnn bnov bnz bov bz'.split(' ').forEach(m => MN[m] = 'br8');
+'bra rcall'.split(' ').forEach(m => MN[m] = 'br11');
+'addlw andlw iorlw movlw mullw retlw sublw xorlw'.split(' ').forEach(m => MN[m] = 'lit');
+'clrwdt daw nop pop push reset sleep'.split(' ').forEach(m => MN[m] = 'none');
+Object.assign(MN, { goto:'abs', call:'abs', return:'ret', retfie:'ret', movff:'movff', lfsr:'lfsr', movlb:'movlb', tblrd:'tbl', tblwt:'tbl', banksel:'banksel' });
+const vecOf = name => { const n = name.toLowerCase(); if (/^reset/.test(n)) return 0; if (/(isr|int|irq)/.test(n) && /(lo|low|isrl)/.test(n)) return 0x18; if (/(isr|int|irq).*vec|vec.*(isr|int)|^isr|^int/.test(n)) return 8; return null; };
+const hx = (v, n) => '0x' + (v >>> 0).toString(16).toUpperCase().padStart(n || 2, '0');
+function aerr(line, msg) { const e = new Error(msg); e.line = line; e.kind = 'compile'; return e; }
+function stripComment(s) { let q = null; for (let i = 0; i < s.length; i++) { const c = s[i]; if (q) { if (c === q) q = null; } else if (c === "'" || c === '"') q = c; else if (c === ';' || (c === '/' && s[i + 1] === '/')) return s.slice(0, i); } return s; }
+function splitOps(s) { const out = []; let cur = '', d = 0, q = null; for (const c of s) { if (q) { cur += c; if (c === q) q = null; continue; } if (c === "'" || c === '"') { q = c; cur += c; continue; } if (c === '(') d++; if (c === ')') d--; if (c === ',' && d === 0) { out.push(cur.trim()); cur = ''; continue; } cur += c; } if (cur.trim() || out.length) out.push(cur.trim()); return out; }
+function strBytes(s) { const out = []; for (let i = 0; i < s.length; i++) { if (s[i] === '\\' && i + 1 < s.length) { const m = { n:10, r:13, t:9, '0':0, '\\':92, "'":39, '"':34 }[s[i + 1]]; if (m != null) { out.push(m); i++; continue; } } out.push(s.charCodeAt(i) & 255); } return out; }
+function parseNum(s, ln) {
+  if (/^[0-9][0-9a-f]*h$/i.test(s)) return parseInt(s.slice(0, -1), 16);
+  if (/^0x[0-9a-f]+$/i.test(s)) return parseInt(s.slice(2), 16);
+  if (/^0b[01]+$/i.test(s)) return parseInt(s.slice(2), 2);
+  if (/^[01]+b$/i.test(s)) return parseInt(s.slice(0, -1), 2);
+  if (/^[0-9]+d?$/i.test(s)) return parseInt(s, 10);
+  if (/^[0-7]+[oq]$/i.test(s)) return parseInt(s.slice(0, -1), 8);
+  throw aerr(ln, `Bad number '${s}'. Use 0x1F, 1Fh, 10100101B or 31`);
+}
+function evalExpr(str, ctx, ln) {
+  const toks = []; let i = 0;
+  while (i < str.length) {
+    const c = str[i];
+    if (/\s/.test(c)) { i++; continue; }
+    if (/[0-9]/.test(c)) { const m = /^[0-9][0-9a-zA-Z]*/.exec(str.slice(i)); toks.push({ t:'n', v:parseNum(m[0], ln) }); i += m[0].length; continue; }
+    if (c === "'") { const m = /^'(\\.|[^'])'/.exec(str.slice(i)); if (!m) throw aerr(ln, "Bad character constant: use one character in single quotes, e.g. '0'"); toks.push({ t:'n', v:strBytes(m[1])[0] }); i += m[0].length; continue; }
+    if (/[A-Za-z_?]/.test(c)) { const m = /^[A-Za-z_?][\w?]*/.exec(str.slice(i)); toks.push({ t:'id', v:m[0] }); i += m[0].length; continue; }
+    if (c === '$') { toks.push({ t:'n', v:ctx.here }); i++; continue; }
+    const two = str.substr(i, 2); if (two === '<<' || two === '>>') { toks.push({ t:'op', v:two }); i += 2; continue; }
+    if ('+-*/%&|^~()'.includes(c)) { toks.push({ t:'op', v:c }); i++; continue; }
+    throw aerr(ln, `Unexpected '${c}' in '${str.trim()}'`);
+  }
+  let p = 0;
+  const PR = { '|':1, '^':2, '&':3, '<<':4, '>>':4, '+':5, '-':5, '*':6, '/':6, '%':6 };
+  function unary() {
+    const t = toks[p++]; if (!t) throw aerr(ln, `Missing value in '${str.trim()}'`);
+    if (t.t === 'n') return t.v;
+    if (t.t === 'op') {
+      if (t.v === '-') return -unary(); if (t.v === '+') return unary(); if (t.v === '~') return ~unary();
+      if (t.v === '(') { const v = bin(1); const c = toks[p++]; if (!c || c.v !== ')') throw aerr(ln, "Missing ')'"); return v; }
+      throw aerr(ln, `Unexpected '${t.v}' in '${str.trim()}'`);
+    }
+    const lo = t.v.toLowerCase();
+    if (['low','high','highword','lowword','bankmask'].includes(lo)) { const v = unary(); return lo === 'low' ? v & 255 : lo === 'high' ? (v >> 8) & 255 : lo === 'highword' ? (v >> 16) & 0xFFFF : lo === 'lowword' ? v & 0xFFFF : v & 255; }
+    return ctx.resolve(t.v, ln);
+  }
+  function bin(minP) {
+    let l = unary();
+    for (;;) {
+      const t = toks[p]; if (!t || t.t !== 'op' || !PR[t.v] || PR[t.v] < minP) break; p++;
+      const r = bin(PR[t.v] + 1);
+      switch (t.v) { case '+': l += r; break; case '-': l -= r; break; case '*': l *= r; break; case '/': if (!r) throw aerr(ln, 'Division by zero'); l = Math.trunc(l / r); break; case '%': l %= r; break; case '<<': l <<= r; break; case '>>': l >>= r; break; case '&': l &= r; break; case '|': l |= r; break; case '^': l ^= r; break; }
+    }
+    return l;
+  }
+  if (!toks.length) throw aerr(ln, 'Missing operand');
+  const v = bin(1); if (p < toks.length) throw aerr(ln, `Unexpected '${toks[p].v}' in '${str.trim()}'`); return v;
+}
+
+function assemble(src) {
+  const L = src.split('\n'); const hints = []; const hint = m => { if (!hints.includes(m)) hints.push(m); };
+  const defs = new Map(), equs = new Map(), labels = new Map(), psects = new Map(); const items = [];
+  let ps = null, pbaden = true, hasInc = false, endSeen = false;
+  const expandDefs = s => { for (let k = 0; k < 10; k++) { let ch = false; s = s.replace(/[A-Za-z_]\w*/g, w => { if (defs.has(w)) { ch = true; return defs.get(w); } return w; }); if (!ch) break; } return s; };
+  function getPsect(name, flags) {
+    let p = psects.get(name); if (p) return p;
+    const f = (flags || '').toLowerCase(); p = { name, kind:'code', off:0, size:0, abs:/\babs\b/.test(f), ln:0 };
+    let m;
+    if (/^udata_acs$/i.test(name) || /class\s*=\s*comram/.test(f)) { p.kind = 'ram'; p.bank = -1; }
+    else if ((m = /^udata_bank(\d+)$/i.exec(name)) || (m = /class\s*=\s*bank(\d+)/.exec(f))) { p.kind = 'ram'; p.bank = +m[1]; }
+    else if (/^udata$/i.test(name) || /space\s*=\s*1/.test(f) || /class\s*=\s*ram/.test(f)) { p.kind = 'ram'; p.bank = 1; }
+    psects.set(name, p); return p;
+  }
+  const constResolve = (n, ln) => { if (equs.has(n)) return evalEqu(n, ln); throw aerr(ln, `'${n}' must be a constant here`); };
+  const evalNow = (s, ln) => evalExpr(s, { here:0, resolve:constResolve }, ln);
+  const evaluating = new Set();
+  function evalEqu(n, ln) { const e = equs.get(n); if (evaluating.has(n)) throw aerr(e.ln, `'${n}' is defined in terms of itself`); evaluating.add(n); try { return evalExpr(e.expr, { here:0, resolve }, e.ln); } finally { evaluating.delete(n); } }
+  function resolve(n, ln) {
+    if (labels.has(n)) { const l = labels.get(n); return l.ps.base + l.off; }
+    if (equs.has(n)) return evalEqu(n, ln);
+    if (ADDR[n] != null) { if (!hasInc) throw aerr(ln, `Register names such as ${n} come from xc.inc: add #include <xc.inc> near the top`); return ADDR[n]; }
+    const pm = /^([A-Z0-9]+)_([A-Z0-9]+)_POSN$/.exec(n); if (pm && REGS[pm[1]] && REGS[pm[1]].bits[pm[2]]) return REGS[pm[1]].bits[pm[2]][0];
+    if (ADDR[n.toUpperCase()] != null) throw aerr(ln, `Register names are upper case in xc.inc: write ${n.toUpperCase()}`);
+    const bi = bitInfo(n); if (bi) throw aerr(ln, `Write the bit as a number: ${n} is bit ${bi[1]} of ${bi[0]}, e.g.  bsf ${bi[0]}, ${bi[1]}, c`);
+    if (/^[abcfw]$/i.test(n)) throw aerr(ln, `'${n}' is not allowed in this position`);
+    throw aerr(ln, `'${n}' is not defined`);
+  }
+  // pass 1
+  for (let i = 0; i < L.length && !endSeen; i++) {
+    const ln = i + 1; let s = stripComment(L[i]); if (!s.trim()) continue;
+    const t = s.trim();
+    if (t[0] === '#') {
+      const m = /^#\s*(\w+)\s*(.*)$/.exec(t); if (!m) throw aerr(ln, `Cannot read '${t}'`);
+      if (m[1] === 'include') { if (/xc\.inc|p18f4550\.inc|pic18f4550\.inc/i.test(m[2])) hasInc = true; else throw aerr(ln, `Unknown include ${m[2]}: use #include <xc.inc>`); }
+      else if (m[1] === 'define') { const dm = /^([A-Za-z_]\w*)\s*(.*)$/.exec(m[2]); if (!dm) throw aerr(ln, 'Bad #define'); defs.set(dm[1], dm[2]); }
+      else if (m[1] === 'undef') defs.delete(m[2].trim());
+      else hint(`#${m[1]} is not handled by the simulator; the line was skipped.`);
+      continue;
+    }
+    s = expandDefs(s);
+    let label = null, m = /^\s*([A-Za-z_?][\w?]*)\s*:/.exec(s);
+    if (m) { label = m[1]; s = s.slice(m[0].length); }
+    const rest = s.trim();
+    m = /^([A-Za-z_]\w*)\s+(equ|set)\s+(.+)$/i.exec(rest);
+    if (m) { if (label) throw aerr(ln, 'Write either a label or an EQU on a line, not both'); equs.set(m[1], { expr:m[3], ln }); continue; }
+    if (label) {
+      if (!ps) throw aerr(ln, `Label '${label}' is outside any PSECT: put a PSECT line above it`);
+      if (labels.has(label) || equs.has(label)) throw aerr(ln, `'${label}' is defined twice`);
+      if (ADDR[label] != null) throw aerr(ln, `'${label}' is a register name in xc.inc: choose another name`);
+      if (MN[label.toLowerCase()]) throw aerr(ln, `'${label}' is an instruction name: choose another label`);
+      labels.set(label, { ps, off:ps.off, ln });
+    }
+    if (!rest) continue;
+    m = /^([A-Za-z_]\w*)(\*\+|\*-|\+\*|\*)?(?:\s+([\s\S]*))?$/.exec(rest);
+    if (!m) throw aerr(ln, `Cannot read '${rest}'`);
+    const word = m[1], lw = word.toLowerCase(), suffix = m[2] || '', arg = (m[3] || '').trim();
+    switch (lw) {
+      case 'processor': if (!/18f4550/i.test(arg)) throw aerr(ln, 'This trainer has a PIC18F4550: write PROCESSOR 18F4550'); continue;
+      case 'config':
+        for (const kv of splitOps(arg)) { const mm = /^(\w+)\s*=\s*(\w+)$/.exec(kv.trim()); if (!mm) throw aerr(ln, 'Write CONFIG settings as NAME = VALUE, e.g. CONFIG WDT = OFF');
+          const k = mm[1].toUpperCase(), v = mm[2].toUpperCase(); if (k === 'PBADEN') pbaden = v !== 'OFF'; if (k === 'FOSC' && v !== 'HS') hint('The trainer runs from a 20 MHz crystal, so use CONFIG FOSC = HS.'); }
+        continue;
+      case 'psect': { const parts = splitOps(arg); const name = parts[0]; if (!/^[A-Za-z_]\w*$/.test(name || '')) throw aerr(ln, 'PSECT needs a name, e.g. PSECT code'); ps = getPsect(name, parts.slice(1).join(',')); if (!ps.ln) ps.ln = ln; continue; }
+      case 'end': endSeen = true; continue;
+      case 'global': case 'list': case 'title': case 'subtitle': case 'nolist': case 'page': case 'opt': continue;
+      case 'macro': case 'endm': throw aerr(ln, 'Macros (MACRO / ENDM) are not supported by the simulator: use a subroutine instead');
+      case 'radix': throw aerr(ln, 'RADIX is not supported: write hex as 0x1F and binary as 10100101B');
+    }
+    if (!ps) throw aerr(ln, `'${word}' must come after a PSECT line, e.g. PSECT code`);
+    if (lw === 'ds') { const n = evalNow(arg, ln); if (n < 0) throw aerr(ln, 'DS needs a positive size'); ps.off += n; ps.size = Math.max(ps.size, ps.off); continue; }
+    if (lw === 'align') { const n = evalNow(arg, ln) || 1; if (ps.off % n) ps.off += n - ps.off % n; ps.size = Math.max(ps.size, ps.off); continue; }
+    if (lw === 'org') { ps.off = evalNow(arg, ln); ps.size = Math.max(ps.size, ps.off); continue; }
+    if (lw === 'db' || lw === 'dw') {
+      if (ps.kind === 'ram') throw aerr(ln, 'DB and DW belong in a code PSECT; reserve RAM with DS');
+      const ops = splitOps(arg); let n = 0;
+      for (const o of ops) { const q = /^(['"])([\s\S]*)\1$/.exec(o); const k = q && q[2].length !== 1 ? strBytes(q[2]).length : 1; n += lw === 'db' ? k : 2 * k; }
+      items.push({ ln, ps, off:ps.off, kind:lw, ops }); ps.off += n; ps.size = Math.max(ps.size, ps.off); continue;
+    }
+    if (!MN[lw]) {
+      if (!label && !/^\s/.test(L[i]) && !arg) throw aerr(ln, `'${word}' is not an instruction. In pic-as a label needs a colon: ${word}:`);
+      throw aerr(ln, `Unknown instruction or directive '${word}'`);
+    }
+    if (ps.kind === 'ram') throw aerr(ln, `Instructions go in a code PSECT, not in RAM psect '${ps.name}' (add PSECT code above)`);
+    if (ps.off % 2) throw aerr(ln, 'This instruction would sit at an odd address: put ALIGN 2 after your DB data');
+    const size = ['goto','call','movff','lfsr'].includes(lw) ? 4 : 2;
+    items.push({ ln, ps, off:ps.off, kind:'ins', mn:lw, suffix, arg });
+    ps.off += size; ps.size = Math.max(ps.size, ps.off);
+  }
+  // layout
+  const code = [...psects.values()].filter(p => p.kind === 'code' && p.size > 0);
+  if (!code.length) throw aerr(1, 'There are no instructions. Put your code after a PSECT line such as PSECT code');
+  let reset = code.find(p => vecOf(p.name) === 0);
+  if (!reset) { reset = code[0]; reset.forceReset = true; hint(`No resetVec psect was found, so the simulator starts at PSECT ${reset.name}. In MPLAB X, link your reset psect to address 0 (e.g. -presetVec=0h).`); }
+  let next = 0;
+  for (const p of code) { const v = p.forceReset ? 0 : vecOf(p.name); if (v != null || p.abs) { p.base = p.abs ? 0 : v; next = Math.max(next, p.base + p.size); } }
+  const fixed = code.filter(p => p.base != null).sort((a, b) => a.base - b.base);
+  for (let k = 1; k < fixed.length; k++) if (fixed[k - 1].base + fixed[k - 1].size > fixed[k].base) throw aerr(fixed[k - 1].ln, `PSECT ${fixed[k - 1].name} is too long and runs into ${fixed[k].name} at ${hx(fixed[k].base, 4)}: keep only a goto in it`);
+  next += next & 1;
+  for (const p of code) if (p.base == null) { p.base = next; next += p.size; next += next & 1; }
+  if (next > 0x8000) throw aerr(1, 'The program is larger than the 32 KB of flash');
+  let acs = 0; const bankNext = {};
+  for (const p of psects.values()) if (p.kind === 'ram') {
+    if (p.bank === -1) { p.base = acs; acs += p.size; if (acs > 0x60) throw aerr(p.ln, 'udata_acs holds 96 bytes at most (0x00 to 0x5F)'); }
+    else { const b = p.bank; if (b > 7) throw aerr(p.ln, 'The PIC18F4550 has RAM banks 0 to 7'); const st = bankNext[b] ?? (b === 0 ? 0x60 : b * 0x100); p.base = st; bankNext[b] = st + p.size; if (bankNext[b] > b * 0x100 + 0x100) throw aerr(p.ln, `Bank ${b} is full`); }
+  }
+  // pass 2
+  const prog = new Array(0x4000), rom = new Uint8Array(0x8000).fill(0xFF);
+  for (const it of items) {
+    const ln = it.ln, addr = it.ps.base + it.off;
+    const ctx = { here:addr, resolve }; const E = s => evalExpr(s, ctx, ln);
+    if (it.kind === 'db' || it.kind === 'dw') {
+      let a = addr;
+      for (const o of it.ops) { const q = /^(['"])([\s\S]*)\1$/.exec(o); const vals = q && q[2].length !== 1 ? strBytes(q[2]) : [E(o)];
+        for (const v of vals) { if (it.kind === 'db') rom[a++] = v & 255; else { rom[a++] = v & 255; rom[a++] = (v >> 8) & 255; } } }
+      continue;
+    }
+    const mn = it.mn, kind = MN[mn]; let ops = it.arg ? splitOps(it.arg) : [];
+    const ins = { mn, ln, size:['goto','call','movff','lfsr'].includes(mn) ? 4 : 2 };
+    const need = (a, b) => { if (ops.length < a || ops.length > b) throw aerr(ln, `${mn.toUpperCase()} takes ${a === b ? a : a + ' to ' + b} operand${b === 1 ? '' : 's'}, e.g. ${EXAMPLE[kind] || mn}`); };
+    const isAcc = s => /^(a|c|0|access)$/i.test(s), isBank = s => /^(b|1|banked)$/i.test(s);
+    const file = (s, accS) => {
+      const v = E(s); if (v < 0 || v > 0xFFF) throw aerr(ln, `Address ${hx(v, 3)} is outside data memory`);
+      let banked;
+      if (accS == null) { banked = !(v < 0x60 || v >= 0xF60); hint('Write the access operand on file instructions, e.g. movwf LATD, c (as the lessons do), so MPLAB X builds exactly what you mean.'); }
+      else if (isAcc(accS)) banked = false; else if (isBank(accS)) banked = true; else throw aerr(ln, `The last operand must be c (access bank) or b (banked), not '${accS}'`);
+      if (!banked) { if (v >= 0x60 && v < 0xF60) hint(`'${s}' is at ${hx(v, 3)} in bank ${v >> 8}, outside the access bank, so ", c" reaches a different address. Put it in udata_acs, or use BANKSEL and ", b".`); ins.ea = (v & 255) < 0x60 ? v & 255 : 0xF00 | (v & 255); }
+      else { ins.bk = true; ins.f8 = v & 255; }
+    };
+    const dest = s => { if (s == null) { hint('Write the destination on every file instruction: w (result to W) or f (result back to the register), e.g. incf count, f, c.'); return 1; } if (/^(w|0)$/i.test(s)) return 0; if (/^(f|1)$/i.test(s)) return 1; throw aerr(ln, `The destination must be w or f, not '${s}'`); };
+    const lit = s => { const v = E(s); if (v < -128 || v > 255) throw aerr(ln, `${v} does not fit in 8 bits (0 to 255)`); return v & 255; };
+    const target = s => { const v = E(s); if (v & 1) throw aerr(ln, `Jump target ${hx(v, 4)} is an odd address`); if (v < 0 || v >= 0x8000) throw aerr(ln, `Jump target ${hx(v, 4)} is outside program memory`); return v; };
+    switch (kind) {
+      case 'fda': need(1, 3);
+        if (ops.length === 2 && (isAcc(ops[1]) || isBank(ops[1]))) { file(ops[0], ops[1]); ins.d = dest(null); }
+        else { file(ops[0], ops[2]); ins.d = dest(ops[1]); }
+        break;
+      case 'fa': need(1, 2); file(ops[0], ops[1]); break;
+      case 'fba':
+        if (ops.length === 1) { const bi = bitInfo(ops[0].trim()); if (!bi) throw aerr(ln, `${mn.toUpperCase()} needs a register and a bit number, e.g. ${mn} LATD, 0, c`); ops = [bi[0], String(bi[1]), 'c']; }
+        need(2, 3); file(ops[0], ops[2]); ins.b = E(ops[1]); if (ins.b < 0 || ins.b > 7) throw aerr(ln, 'The bit number must be 0 to 7'); break;
+      case 'br8': case 'br11': { need(1, 1); ins.tgt = target(ops[0]); const off = (ins.tgt - addr - 2) / 2, lim = kind === 'br8' ? 128 : 1024;
+        if (off < -lim || off >= lim) throw aerr(ln, `${ops[0]} is too far for ${mn.toUpperCase()} (±${lim} words): ${kind === 'br8' ? 'branch the other way over a GOTO' : 'use GOTO or CALL'}`); break; }
+      case 'lit': need(1, 1); ins.k = lit(ops[0]); break;
+      case 'none': need(0, 0); if (mn === 'reset') hint('RESET jumps back to address 0 in the simulator; registers are not reset.'); break;
+      case 'abs': need(1, mn === 'call' ? 2 : 1); ins.tgt = target(ops[0]); ins.s = ops[1] && /^(1|f|fast)$/i.test(ops[1]) ? 1 : 0; break;
+      case 'ret': need(0, 1); ins.s = ops[0] && /^(1|f|fast)$/i.test(ops[0]) ? 1 : 0; if (ops[0] && !ins.s && !/^0$/.test(ops[0])) throw aerr(ln, `Write ${mn} or ${mn} f (fast)`); break;
+      case 'movff': { need(2, 2); const a = E(ops[0]), b = E(ops[1]); if (a < 0 || a > 0xFFF || b < 0 || b > 0xFFF) throw aerr(ln, 'MOVFF addresses must be 0x000 to 0xFFF'); if (b === 0xFF9 || b >= 0xFFD) throw aerr(ln, 'MOVFF cannot write PCL or TOS'); ins.fs = a; ins.fd = b; break; }
+      case 'lfsr': need(2, 2); ins.n = E(ops[0]); if (ins.n < 0 || ins.n > 2) throw aerr(ln, 'LFSR uses FSR 0, 1 or 2'); ins.k = E(ops[1]) & 0xFFF; break;
+      case 'movlb': need(1, 1); ins.k = E(ops[0]); if (ins.k < 0 || ins.k > 15) throw aerr(ln, 'MOVLB takes a bank number 0 to 15'); break;
+      case 'banksel': need(1, 1); ins.mn = 'movlb'; ins.k = (E(ops[0]) >> 8) & 15; break;
+      case 'tbl': need(0, 0); if (!it.suffix) throw aerr(ln, `Write ${mn}*, ${mn}*+, ${mn}*- or ${mn}+*`); ins.k = { '*':0, '*+':1, '*-':2, '+*':3 }[it.suffix]; if (mn === 'tblwt') hint('TBLWT (writing flash) is not simulated.'); break;
+    }
+    prog[addr >> 1] = ins; if (ins.size === 4) prog[(addr >> 1) + 1] = { mn:'nop', ln, size:2, second:true };
+  }
+  const vars = [];
+  for (const [n, l] of labels) if (l.ps.kind === 'ram' && !/^dly_/.test(n)) vars.push({ name:n, addr:l.ps.base + l.off });
+  vars.sort((a, b) => a.addr - b.addr);
+  return { code:prog, rom, fosc:20e6, pbaden, hints, vars:vars.slice(0, 10), size:next };
+}
+const EXAMPLE = { fda:'incf count, f, c', fa:'movwf LATD, c', fba:'bsf LATD, 0, c', br8:'bz done', br11:'bra loop', lit:'movlw 0x3F', none:'nop', abs:'call delay_ms', movff:'movff count, LATD', lfsr:'lfsr 0, buffer', movlb:'movlb 1', tbl:'tblrd*+' };
+
+
+/* ---------------- Machine ---------------- */
+const STOP = { stop: true };
+const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+function macro() { return new Promise(r => setTimeout(r, 0)); }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function createMachine() {
+  const M = {
+    vt: 0, fosc: 20e6, btn: [0, 0, 0, 0], btnT: [-1e9, -1e9, -1e9, -1e9], keys: new Set(),
+    pot: 512, temp: 28, anSel: 'pot', jp10: 'buzzer', motorSel: 'stepper', bounce: true, running: false, serial: '', warnings: [],
+    onSerial: null, onWarn: null, onStatus: null, speed: 1, line: 0
+  };
+  const r = {}; let tmr0 = 0, tmr0acc = 0, t0hbuf = 0, isrs = [], inIsr = false, stopReq = false, cnt = 0, t0 = 0, lastMacro = 0;
+  let loopCost = 1.2, prevB = [1, 1, 1], warned = {}, B = null;
+  // integration for LED / 7-seg brightness
+  let intT = 0, accT = 0; const ledAcc = new Float64Array(8), segAcc = [new Float64Array(8), new Float64Array(8)];
+  // LCD
+  const lcd = { dd: new Array(128).fill(32), addr: 0, on: false, cursor: false, blink: false, inc: true, four: false, half: false, hold: 0, cg: false, inited: false, shift: 0, prevE: 0 };
+  // buzzer
+  const buz = { prev: 0, last: -1, freq: 0, real: -1e9 };
+  // CD4511 latches (15 = blank), motors, encoder, UART receive queue
+  const seg7 = { latch: [15, 15] };
+  const motor = { angle: 0, elec: 0, steps: 0, dcAngle: 11, dcSpeed: 0, enc: 1 };   // rotor starts aligned with coil RB7 (step 1)
+  let rxq = [], t0pre = 0;
+  M.seg7 = seg7; M.motor = motor;
+
+  function warn(key, msg) { if (warned[key]) return; warned[key] = 1; M.warnings.push(msg); if (M.onWarn) M.onWarn(msg); }
+  function analogCount() { const p = r.ADCON1 & 15; return p >= 3 ? 15 - p : 13; }
+  function btnLevel(i) {
+    let lvl = M.btn[i] ? 0 : 1;
+    if (M.bounce) { const dt = M.vt - M.btnT[i]; if (dt >= 0 && dt < 2600) { let k = 0; for (const x of [150, 400, 750, 1200, 1800]) if (dt >= x) k++; if (k % 2 === 1) lvl = 1 - lvl; } }
+    return lvl;
+  }
+  function bouncing() { if (!M.bounce) return false; for (let i = 0; i < 3; i++) { const dt = M.vt - M.btnT[i]; if (dt >= 0 && dt < 2600) return true; } return false; }
+  const RB_AN = [12, 10, 8, 9, 11];
+  function rowLow(row) { const b = 4 + row; return !((r.TRISD >> b) & 1) && !((r.LATD >> b) & 1); }
+  function pinIn(P, i) {
+    if (P === 'B') {
+      if (i < 5 && RB_AN[i] < analogCount()) return 0;
+      if (i < 4) {                                   // KC1-KC4: 10k pull-ups; SW1-SW3 share KC1-KC3
+        let lvl = i < 3 ? btnLevel(i) : 1;
+        for (const k of M.keys) if (k % 4 === i && rowLow(k >> 2)) lvl = 0;
+        return lvl;
+      }
+      return 0;                                      // RB4-RB7 only drive the L293D inputs
+    }
+    if (P === 'A') return i === 4 ? motor.enc : 0;   // RA4 / T0CKI: encoder IR sensor
+    if (P === 'C') return i === 7 ? 1 : 0;
+    if (P === 'E') return i < 2 ? 1 : 0;             // CD4511 LE pins are pulled up
+    return 0;
+  }
+  function tris(P) { return r['TRIS' + P]; }
+  function outByte(P) { return r['LAT' + P] & ~tris(P) & 255; }
+  function outBit(P, i) { return (tris(P) >> i & 1) ? 0 : (r['LAT' + P] >> i & 1); }
+  function pinLevel(P, i) { return (tris(P) >> i & 1) ? pinIn(P, i) : (r['LAT' + P] >> i & 1); }
+  function readPort(P) { let v = 0; const n = P === 'E' ? 4 : 8; for (let i = 0; i < n; i++) v |= pinLevel(P, i) << i; return v; }
+  M.pin = (P, i) => { const inp = tris(P) >> i & 1; return { out: !inp, lvl: inp ? pinIn(P, i) : (r['LAT' + P] >> i & 1) }; };
+
+  function integ() {
+    const dt = M.vt - intT; if (dt <= 0) return; intT = M.vt; accT += dt;
+    const d = outByte('D'), a = outByte('A');
+    if (!d) return;
+    for (let b = 0; b < 8; b++) if (d >> b & 1) ledAcc[b] += dt;
+  }
+  M.sample = () => {
+    integ();
+    const d = outByte('D'); const res = { led: [], seg: [[], []] };
+    const BCD = [0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F];
+    for (let b = 0; b < 8; b++) {
+      res.led[b] = accT > 0 ? ledAcc[b] / accT : (d >> b & 1);
+      ledAcc[b] = 0;
+      for (let k = 0; k < 2; k++) { const v = seg7.latch[k]; res.seg[k][b] = v < 10 && b < 7 ? (BCD[v] >> b) & 1 : 0; }
+    }
+    accT = 0;
+    return res;
+  };
+
+  function lcdNext(a, d) { a = (a + d) & 0x7F; if (d > 0) { if (a === 0x28) a = 0x40; else if (a === 0x68) a = 0; } else { if (a === 0x3F) a = 0x27; else if (a === 0x7F) a = 0x67; } return a; }
+  function lcdByte(rs, b) {
+    if (lcd.four) { const nib = b >> 4; if (!lcd.half) { lcd.hold = nib; lcd.half = true; return; } b = (lcd.hold << 4) | nib; lcd.half = false; }
+    if (!rs) {
+      if (b & 0x80) { lcd.addr = b & 0x7F; lcd.cg = false; }
+      else if (b & 0x40) lcd.cg = true;
+      else if (b & 0x20) { lcd.inited = true; const dl = b & 0x10; if (!dl && !lcd.four) { lcd.four = true; lcd.half = false; } else if (dl && lcd.four) lcd.four = false; }
+      else if (b & 0x10) { if (b & 0x08) lcd.shift += (b & 0x04) ? -1 : 1; else lcd.addr = lcdNext(lcd.addr, (b & 0x04) ? 1 : -1); }
+      else if (b & 0x08) { lcd.on = !!(b & 4); lcd.cursor = !!(b & 2); lcd.blink = !!(b & 1); }
+      else if (b & 0x04) lcd.inc = !!(b & 2);
+      else if (b & 0x02) { lcd.addr = 0; lcd.shift = 0; }
+      else if (b & 0x01) { lcd.dd.fill(32); lcd.addr = 0; lcd.shift = 0; lcd.inc = true; }
+    } else {
+      if (!lcd.inited) warn('lcdinit', 'LCD: data was sent before the LCD was initialised (send 0x38 first).');
+      if (lcd.cg) return;
+      lcd.dd[lcd.addr] = b; lcd.addr = lcdNext(lcd.addr, lcd.inc ? 1 : -1);
+    }
+  }
+  M.lcd = lcd;
+  function pwmDuty() { if ((r.CCP1CON & 0x0C) === 0x0C && (r.T2CON & 4) && !(r.TRISC & 4)) return Math.min(1, ((r.CCPR1L << 2) | ((r.CCP1CON >> 4) & 3)) / (4 * (r.PR2 + 1))); return null; }
+  function rc2() { const p = pwmDuty(); return p == null ? outBit('C', 2) : p; }
+  function enLevel() { return M.jp10 === 'pwm' ? rc2() : 0; }
+  M.pwmDuty = pwmDuty; M.rc2 = rc2; M.enLevel = enLevel;
+  function stepperUpdate() {
+    if (M.motorSel !== 'stepper') return;
+    const en = enLevel(); const b = (r.LATB & ~r.TRISB & 0xF0) >> 4;
+    if (b && M.jp10 !== 'pwm' && rc2()) warn('jp10', 'Motor: RC2 is high but JP10 is set to BUZZER, so the L293D is not enabled. Set JP10 to PWM (click it on the board).');
+    if (en < 0.5 || !b) return;
+    const ANG = [270, 90, 180, 0]; let x = 0, y = 0;             // RB4, RB5, RB6, RB7 coil directions
+    for (let k = 0; k < 4; k++) if (b >> k & 1) { x += Math.cos(ANG[k] * Math.PI / 180); y += Math.sin(ANG[k] * Math.PI / 180); }
+    if (Math.abs(x) < 1e-6 && Math.abs(y) < 1e-6) return;
+    const el = Math.atan2(y, x) * 180 / Math.PI;
+    if (motor.elec != null) { let d = el - motor.elec; d = ((d + 540) % 360) - 180; if (Math.abs(d) > 1) { motor.angle += d / 90 * 1.8; motor.steps += Math.round(d / 90); } }
+    motor.elec = el;
+  }
+  function encUpdate() {
+    const a = ((motor.dcAngle % 45) + 45) % 45, lvl = a < 22.5 ? 1 : 0;   // 8 spokes: 16 transitions per turn
+    if (lvl === motor.enc) return;
+    const old = motor.enc; motor.enc = lvl; const t = r.T0CON;
+    if ((t & 0x80) && (t & 0x20) && (tris('A') >> 4 & 1)) {
+      const falling = old === 1 && lvl === 0;
+      if (falling === !!(t & 0x10)) {                     // T0SE = 1: count high-to-low edges
+        let inc = 1; if (!(t & 0x08)) { t0pre++; const pre = 2 << (t & 7); if (t0pre >= pre) { t0pre = 0; } else inc = 0; }
+        if (inc) { const mod = (t & 0x40) ? 256 : 65536; let v = (mod === 256 ? (tmr0 & 255) : tmr0) + 1; if (v >= mod) { r.INTCON |= 0x04; v %= mod; } tmr0 = v; }
+      }
+    }
+  }
+  M.turnDisc = deg => { motor.dcAngle += deg; encUpdate(); };
+  function segUpdate() { for (let k = 0; k < 2; k++) if (!pinLevel('E', k)) seg7.latch[k] = outByte('D') & 15; }
+  function pinsChanged(P) {
+    if (P === 'B' || P === 'C') stepperUpdate();
+    if (P === 'C') {
+      const l = outBit('C', 2);
+      if (l !== buz.prev) { if (buz.last >= 0) { const h = M.vt - buz.last; if (h > 0) buz.freq = 1e6 / (2 * h); } buz.last = M.vt; buz.prev = l; buz.real = now(); }
+    }
+    if (P === 'E' || P === 'D') segUpdate();
+    if (P === 'A' || P === 'D') {                       // LCD: RS = RA2, E = RA3, data = RD0-RD7
+      const e = outBit('A', 3);
+      if (lcd.prevE && !e) lcdByte(outBit('A', 2), outByte('D'));
+      lcd.prevE = e;
+    }
+  }
+  M.buzzer = () => {                                     // active buzzer: sounds while RC2 is high (JP10 = BUZZER)
+    if (M.jp10 !== 'buzzer') return { on: false };
+    const p = pwmDuty(); const on = p != null ? p > 0.02 : (outBit('C', 2) === 1 || now() - buz.real < 60);
+    return { on, freq: buz.freq };
+  };
+
+  function adcConvert(v) {
+    if (!(v & 1)) { warn('adon', 'ADC: GO was set while ADON = 0, so the conversion never starts (set ADCON0bits.ADON = 1 first).'); return; }
+    const ch = (v >> 2) & 15;
+    let val = ch === 0 ? (M.anSel === 'pot' ? M.pot : M.anSel === 'lm35' ? M.temp * 0.01 / 5 * 1023 : 0) : 0;
+    if (ch >= analogCount()) { warn('pcfg' + ch, `ADC: channel AN${ch} is configured as digital in ADCON1, so the result is 0.`); val = 0; }
+    val = Math.max(0, Math.min(1023, Math.round(val)));
+    if (r.ADCON2 & 0x80) { r.ADRESH = val >> 8; r.ADRESL = val & 255; } else { r.ADRESH = val >> 2; r.ADRESL = (val & 3) << 6; }
+    r.ADCON0 = v & ~2; r.PIR1 |= 0x40;
+  }
+  function uartTx(v) {
+    if (!(r.RCSTA & 0x80) || !(r.TXSTA & 0x20)) { warn('uart', 'UART: TXREG was written but SPEN or TXEN is 0, so nothing was sent.'); return; }
+    emit(String.fromCharCode(v));
+  }
+  function emit(s) { M.serial += s; if (M.serial.length > 20000) M.serial = M.serial.slice(-15000); if (M.onSerial) M.onSerial(s); }
+  M.baud = () => {
+    const brg16 = r.BAUDCON & 8, brgh = r.TXSTA & 4, n = brg16 ? (r.SPBRGH << 8 | r.SPBRG) : r.SPBRG;
+    const div = brg16 && brgh ? 4 : (brg16 || brgh ? 16 : 64);
+    return (r.RCSTA & 0x80) ? Math.round(M.fosc / (div * (n + 1))) : 0;
+  };
+
+  function rd(n) {
+    switch (n) {
+      case 'PORTA': case 'PORTB': case 'PORTC': case 'PORTD': case 'PORTE': return readPort(n[4]);
+      case 'TMR0L': { const v = Math.floor(tmr0); t0hbuf = (r.T0CON & 0x40) ? 0 : (v >> 8) & 255; return v & 255; }
+      case 'TMR0H': return t0hbuf;
+      case 'TXSTA': return r.TXSTA | 2;
+      case 'PIR1': return r.PIR1 | 0x10 | (rxq.length && (r.RCSTA & 0x90) === 0x90 ? 0x20 : 0);
+      case 'RCREG': return rxq.length ? rxq.shift() : 0;
+    }
+    return r[n];
+  }
+  function raw(n) {
+    if (n.startsWith('PORT')) return r['LAT' + n[4]];
+    if (n === 'TMR0L') return Math.floor(tmr0) & 255;
+    if (n === 'TMR0H') return t0hbuf;
+    return rd(n);
+  }
+  function wr(n, v) {
+    v = (Number(v) | 0) & 255;
+    if (n.startsWith('PORT')) n = 'LAT' + n[4];
+    if (n.startsWith('LAT') || n.startsWith('TRIS')) {
+      const P = n[n.length - 1]; if (P === 'A' || P === 'D') integ();
+      if (n === 'TRISE') v = (v & 7) | 8;
+      r[n] = v; pinsChanged(P); return;
+    }
+    switch (n) {
+      case 'TMR0L': tmr0 = (r.T0CON & 0x40) ? v : (t0hbuf << 8) | v; tmr0acc = 0; return;
+      case 'TMR0H': t0hbuf = v; return;
+      case 'ADCON0': r.ADCON0 = v; if (v & 2) adcConvert(v); return;
+      case 'TXREG': r.TXREG = v; uartTx(v); return;
+      case 'TXSTA': r.TXSTA = v | 2; return;
+    }
+    r[n] = v;
+  }
+  const S = {};
+  for (const n in REGS) {
+    Object.defineProperty(S, n, { get: () => rd(n), set: v => wr(n, v) });
+    const bo = {}, bits = REGS[n].bits;
+    for (const b in bits) {
+      const [p, w] = bits[b], m = (1 << w) - 1;
+      Object.defineProperty(bo, b, { get: () => (rd(n) >> p) & m, set: v => { wr(n, (raw(n) & ~(m << p)) | (((Number(v) | 0) & m) << p)); } });
+    }
+    S[n + 'bits'] = bo;
+  }
+
+  function tick(dt) {
+    M.vt += dt;
+    if (M.motorSel === 'dc') {
+      const in1 = outBit('B', 4), in2 = outBit('B', 5), dir = in1 === in2 ? 0 : (in2 ? 1 : -1);
+      const target = dir * enLevel() * 720;                // up to 2 turns per second
+      motor.dcSpeed += (target - motor.dcSpeed) * Math.min(1, dt / 180000);
+    } else motor.dcSpeed *= Math.max(0, 1 - dt / 180000);
+    if (Math.abs(motor.dcSpeed) > 0.05) { motor.dcAngle += motor.dcSpeed * dt / 1e6; encUpdate(); }
+    const t = r.T0CON;
+    if ((t & 0x80) && !(t & 0x20)) {
+      const pre = (t & 0x08) ? 1 : (2 << (t & 7));
+      tmr0acc += dt * M.fosc / 4e6 / pre;
+      if (tmr0acc >= 1) {
+        const inc = Math.floor(tmr0acc); tmr0acc -= inc;
+        const mod = (t & 0x40) ? 256 : 65536; let v = (mod === 256 ? (tmr0 & 255) : tmr0) + inc;
+        if (v >= mod) { r.INTCON |= 0x04; v %= mod; }
+        tmr0 = v;
+      }
+    }
+    for (let k = 0; k < 3; k++) {
+      const l = pinLevel('B', k);
+      if (l !== prevB[k]) {
+        const rising = l > prevB[k] ? 1 : 0, edg = (r.INTCON2 >> (6 - k)) & 1;
+        if ((tris('B') >> k & 1) && rising === edg) { if (k === 0) r.INTCON |= 2; else if (k === 1) r.INTCON3 |= 1; else r.INTCON3 |= 2; }
+        prevB[k] = l;
+      }
+    }
+  }
+  function pending() {
+    const ic = r.INTCON; if (!(ic & 0x80) || inIsr) return false;
+    if ((ic & 0x20) && (ic & 0x04)) return true;
+    if ((ic & 0x10) && (ic & 0x02)) return true;
+    const i3 = r.INTCON3; if ((i3 & 0x08) && (i3 & 1)) return true; if ((i3 & 0x10) && (i3 & 2)) return true;
+    if ((ic & 0x40) && (r.PIR1 & r.PIE1 & 0x40)) return true;
+    if ((ic & 0x40) && (r.PIE1 & 0x20) && rxq.length && (r.RCSTA & 0x90) === 0x90) return true;
+    return false;
+  }
+  function rtErr(msg) { const e = new Error(msg); e.line = B ? B.L : 0; e.kind = 'runtime'; return e; }
+  async function service() {
+    if (!isrs.length) { r.INTCON &= ~0x80; throw rtErr('An interrupt fired but no interrupt function is defined. Add: void __interrupt() isr(void) { ... }'); }
+    inIsr = true; r.INTCON &= ~0x80; tick(2);
+    const saved = B.L;
+    try { for (const f of isrs) await f(); } finally { r.INTCON |= 0x80; inIsr = false; B.L = saved; }
+  }
+  async function sync() {
+    if (stopReq) throw STOP;
+    const t = now(); let ahead = M.vt / 1000 / M.speed - (t - t0);
+    if (ahead < -150) { t0 += -ahead - 150; ahead = -150; }
+    if (ahead > 6) { await sleep(Math.min(ahead, 200)); lastMacro = now(); }
+    else if (t - lastMacro > 24) { await macro(); lastMacro = now(); }
+    if (stopReq) throw STOP;
+  }
+  function y() { tick(loopCost); return (++cnt >= 1024) || stopReq || pending(); }
+  async function yld() { cnt = 0; if (stopReq) throw STOP; if (pending()) await service(); await sync(); }
+  async function dus(us) {
+    us = Number(us) || 0; let rem = us;
+    while (rem > 0) {
+      const step = Math.min(rem, bouncing() ? 50 : 500); tick(step); rem -= step;
+      if (pending()) await service();
+      if (stopReq) throw STOP;
+      if (M.vt / 1000 / M.speed - (now() - t0) > 6 || now() - lastMacro > 24) await sync();
+    }
+  }
+
+  function cstr(p) { let s = ''; for (let i = 0; i < 4096; i++) { const c = B.ld(p, i); if (!c) break; s += String.fromCharCode(c); } return s; }
+  function format(fp, args) {
+    const f = cstr(fp); let out = '', ai = 0;
+    for (let i = 0; i < f.length; i++) {
+      const c = f[i]; if (c !== '%') { out += c; continue; }
+      const m = /^([-+ 0#]*)(\d+|\*)?(?:\.(\d+))?(hh|h|ll|l|L)?([diuxXcsfeEgGop%])/.exec(f.slice(i + 1));
+      if (!m) { out += c; continue; } i += m[0].length;
+      const flags = m[1], width = m[2] === '*' ? Number(args[ai++]) : (m[2] ? +m[2] : 0), prec = m[3] != null ? +m[3] : null, sp = m[5], isL = m[4] && m[4][0] === 'l';
+      let s;
+      switch (sp) {
+        case '%': s = '%'; break;
+        case 'd': case 'i': s = String(Math.trunc(Number(args[ai++]) || 0)); break;
+        case 'u': case 'x': case 'X': case 'o': {
+          let v = Math.trunc(Number(args[ai++]) || 0); if (v < 0) v += isL ? 4294967296 : 65536;
+          s = sp === 'u' ? String(v) : v.toString(sp === 'o' ? 8 : 16); if (sp === 'X') s = s.toUpperCase();
+          if (flags.includes('#') && v && sp !== 'u') s = (sp === 'o' ? '0' : sp === 'X' ? '0X' : '0x') + s; break;
+        }
+        case 'c': s = String.fromCharCode(Number(args[ai++]) & 255); break;
+        case 's': s = cstr(args[ai++]); if (prec != null) s = s.slice(0, prec); break;
+        case 'p': ai++; s = '0x0000'; break;
+        default: { const v = Number(args[ai++]) || 0; s = sp === 'f' ? v.toFixed(prec ?? 6) : (sp === 'e' || sp === 'E') ? v.toExponential(prec ?? 6) : String(+v.toPrecision(prec || 6)); if (sp === 'E' || sp === 'G') s = s.toUpperCase(); }
+      }
+      if (flags.includes('+') && /[dif]/.test(sp) && s[0] !== '-') s = '+' + s;
+      if (s.length < width) {
+        if (flags.includes('-')) s = s.padEnd(width);
+        else if (flags.includes('0') && /[diuxXof]/.test(sp)) { const sg = s[0] === '-' || s[0] === '+'; s = sg ? s[0] + s.slice(1).padStart(width - 1, '0') : s.padStart(width, '0'); }
+        else s = s.padStart(width);
+      }
+      out += s;
+    }
+    return out;
+  }
+  function makeB() {
+    const b = {
+      L: 0, dms: ms => dus((Number(ms) || 0) * 1000), dus, yld,
+      idiv: (a, c) => { if (c == 0) throw rtErr('Division by zero'); return Math.trunc(a / c); },
+      imod: (a, c) => { if (c == 0) throw rtErr('Division by zero (%)'); return a % c; },
+      padd: (p, k) => { if (Array.isArray(p)) return { a: p, i: k | 0 }; if (p && p.a) return { a: p.a, i: p.i + (k | 0) }; throw rtErr('Using a pointer that does not point to anything'); },
+      ld: (p, k) => { if (Array.isArray(p)) return p[k | 0] ?? 0; if (p && p.a) return p.a[p.i + (k | 0)] ?? 0; throw rtErr('Using a pointer that does not point to anything'); },
+      st: (p, k, v) => { if (Array.isArray(p)) { p[k | 0] = v; return v; } if (p && p.a) { p.a[p.i + (k | 0)] = v; return v; } throw rtErr('Using a pointer that does not point to anything'); },
+      str: codes => codes.concat(0),
+      arr: (n, init) => { const a = new Array(n).fill(0); for (let i = 0; i < init.length && i < n; i++) a[i] = init[i]; return a; },
+      strlen: p => { let n = 0; while (b.ld(p, n) && n < 4096) n++; return n; },
+      putch: c => { emit(String.fromCharCode(Number(c) & 255)); return c; },
+      printf: async (pf, fmt, ...args) => { const s = format(fmt, args); for (const ch of s) { if (pf) await pf(ch.charCodeAt(0)); else emit(ch); } return s.length; },
+      sprintf: (buf, fmt, ...args) => { const s = format(fmt, args); for (let i = 0; i < s.length; i++) b.st(buf, i, s.charCodeAt(i)); b.st(buf, s.length, 0); return s.length; }
+    };
+    return b;
+  }
+
+  function reset(prog) {
+    for (const n in REGS) r[n] = REGS[n].reset;
+    if (prog && !prog.pbaden) r.ADCON1 = 0x07;
+    M.fosc = prog ? prog.fosc : 20e6; loopCost = 24e6 / M.fosc;
+    M.vt = 0; tmr0 = 0; tmr0acc = 0; t0hbuf = 0; inIsr = false; cnt = 0; warned = {}; M.warnings = [];
+    intT = 0; accT = 0; ledAcc.fill(0); segAcc[0].fill(0); segAcc[1].fill(0);
+    Object.assign(lcd, { addr: 0, on: false, cursor: false, blink: false, inc: true, four: false, half: false, hold: 0, cg: false, inited: false, shift: 0, prevE: 0 }); lcd.dd.fill(32);
+    Object.assign(buz, { prev: 0, last: -1, freq: 0, real: -1e9 });
+    M.btnT = [-1e9, -1e9, -1e9, -1e9];
+    prevB = [0, 1, 2].map(k => pinLevel('B', k));
+    M.serial = ''; rxq = []; t0pre = 0; seg7.latch = [15, 15];
+  }
+  reset(null);
+
+  let current = null;
+  M.stop = async () => { if (current) { stopReq = true; try { await current; } catch (e) {} } };
+  M.run = async (src) => {
+    await M.stop();
+    const prog = compile(src);
+    reset(prog);
+    B = makeB(); stopReq = false;
+    let inst;
+    const job = (async () => {
+      inst = prog.factory(S, B, W, y);
+      isrs = inst.isrs;
+      M.running = true; t0 = now(); lastMacro = t0;
+      try { await inst.main(); return { done: true }; }
+      catch (e) { if (e === STOP) return { stopped: true }; if (e instanceof RangeError) e = rtErr('Stack overflow — is a function calling itself forever?'); if (e.line == null) e.line = B.L; throw e; }
+      finally { M.running = false; }
+    })();
+    current = job.catch(() => {});
+    const res = await job; current = null; return res;
+  };
+  /* ---------- PIC18 CPU for assembly programs ---------- */
+  let actx = null; const actl = { paused:false, step:0 };
+  M.asmPause = on => { actl.paused = !!on; };
+  M.asmStep = () => { actl.step++; };
+  M.asmView = () => actx && actx.view();
+  async function cpu(prog) {
+    const code = prog.code, rom = prog.rom, mem = new Uint8Array(4096), stack = new Int32Array(32);
+    let sp = 0, pc = 0, cyc = 0, lastLn = 0, sleeping = false, pcw = false, shW = 0, shS = 0, shB = 0;
+    const tcy = 4e6 / M.fosc;
+    const flush = () => { if (cyc) { tick(cyc * tcy); cyc = 0; } };
+    const err = msg => { const e = new Error(msg); e.line = lastLn; e.kind = 'runtime'; return e; };
+    const FSRL = [0xFE9, 0xFE1, 0xFD9], INDB = [0xFEF, 0xFE7, 0xFDF];
+    const fsr = n => ((mem[FSRL[n] + 1] & 15) << 8) | mem[FSRL[n]];
+    const setFsr = (n, v) => { v &= 0xFFF; mem[FSRL[n]] = v & 255; mem[FSRL[n] + 1] = v >> 8; };
+    const indN = a => (a >= 0xFEB && a <= 0xFEF) ? 0 : (a >= 0xFE3 && a <= 0xFE7) ? 1 : (a >= 0xFDB && a <= 0xFDF) ? 2 : -1;
+    function indAddr(a, n) {
+      const k = INDB[n] - a; let f = fsr(n);
+      if (k === 0) return f;
+      if (k === 1) { setFsr(n, f + 1); return f; }
+      if (k === 2) { setFsr(n, f - 1); return f; }
+      if (k === 3) { f = (f + 1) & 0xFFF; setFsr(n, f); return f; }
+      return (f + ((mem[0xFE8] << 24) >> 24)) & 0xFFF;
+    }
+    const res1 = a => { const n = indN(a); return n < 0 ? a : indAddr(a, n); };
+    function rdA(a) {
+      if (a < 0xF60) return mem[a];
+      const n = SFR_NAME[a]; if (n) { flush(); return rd(n) & 255; }
+      if (indN(a) >= 0) return 0;
+      if (a === 0xFF9) { mem[0xFFA] = (pc >> 8) & 255; mem[0xFFB] = (pc >> 16) & 31; return pc & 255; }
+      if (a === 0xFFC) return sp;
+      if (a >= 0xFFD) { const tos = sp ? stack[sp - 1] : 0; return (tos >> ((a - 0xFFD) * 8)) & 255; }
+      return mem[a];
+    }
+    function wrA(a, v) {
+      v &= 255;
+      if (a < 0xF60) { mem[a] = v; return; }
+      const n = SFR_NAME[a]; if (n) { flush(); wr(n, v); return; }
+      if (indN(a) >= 0) return;
+      switch (a) {
+        case 0xFF9: pc = ((mem[0xFFB] & 31) << 16) | (mem[0xFFA] << 8) | v; pcw = true; return;
+        case 0xFD8: mem[a] = v & 31; return;
+        case 0xFE0: case 0xFEA: case 0xFE2: case 0xFDA: mem[a] = v & 15; return;
+        case 0xFF8: mem[a] = v & 63; return;
+        case 0xFFC: sp = v & 31; return;
+        case 0xFFD: case 0xFFE: case 0xFFF: if (sp) { const sh = (a - 0xFFD) * 8; stack[sp - 1] = (stack[sp - 1] & ~(255 << sh)) | (v << sh); } return;
+      }
+      mem[a] = v;
+    }
+    const tgt = ins => res1(ins.bk ? ((mem[0xFE0] << 8) | ins.f8) : ins.ea);
+    const put = (ins, a, v) => { if (ins.d) wrA(a, v); else mem[0xFE8] = v & 255; };
+    const setZN = v => { mem[0xFD8] = (mem[0xFD8] & ~0x14) | ((v & 255) ? 0 : 4) | (v & 0x80 ? 16 : 0); };
+    const addF = (x, y, c) => { const v = x + y + c; let s = 0; if (v > 255) s |= 1; if ((x & 15) + (y & 15) + c > 15) s |= 2; if (!(v & 255)) s |= 4; if (~(x ^ y) & (x ^ v) & 0x80) s |= 8; if (v & 0x80) s |= 16; mem[0xFD8] = s; return v & 255; };
+    const skip = () => { const nx = code[pc >> 1]; if (nx && nx.size === 4) { pc += 4; cyc += 2; } else { pc += 2; cyc += 1; } };
+    const push = v => { if (sp >= 31) throw err('Stack overflow: more than 31 nested CALLs. Does a routine call itself, or GOTO back into code that CALLs?'); stack[sp++] = v; };
+    const pop = () => { if (!sp) throw err('Stack underflow: RETURN with nothing to return to. Did you GOTO or BRA into a subroutine instead of CALLing it?'); return stack[--sp]; };
+    const restore = () => { mem[0xFE8] = shW; mem[0xFD8] = shS; mem[0xFE0] = shB; };
+    const tblp = () => ((mem[0xFF8] & 63) << 16) | (mem[0xFF7] << 8) | mem[0xFF6];
+    const setTblp = p => { p &= 0x3FFFFF; mem[0xFF6] = p & 255; mem[0xFF7] = (p >> 8) & 255; mem[0xFF8] = (p >> 16) & 63; };
+    const wake = () => { const ic = r.INTCON, i3 = r.INTCON3; return ((ic & 0x20) && (ic & 4)) || ((ic & 0x10) && (ic & 2)) || ((i3 & 8) && (i3 & 1)) || ((i3 & 0x10) && (i3 & 2)); };
+    function vector() {
+      if (!code[4]) throw err('An interrupt fired but there is no code at 0x0008. Add PSECT intVec, class=CODE, reloc=2 (and the linker option -pintVec=08h).');
+      push(pc); shW = mem[0xFE8]; shS = mem[0xFD8]; shB = mem[0xFE0]; r.INTCON &= ~0x80; pc = 8; cyc += 2; sleeping = false;
+    }
+    function step() {
+      if (sleeping) { cyc += 25; if (wake()) sleeping = false; return; }
+      const ins = code[pc >> 1];
+      if (!ins) {
+        if (pc < 0x8000 && rom[pc] !== 0xFF) throw err(`The CPU ran into data (DB) at ${hx(pc, 4)}. Is a bra/goto missing before your table?`);
+        warn('runoff', `The program ran past its last instruction (${hx(pc, 4)}). Like a real PIC, it runs through empty flash and restarts from address 0. End your program with a loop, e.g.  loop:  bra loop`);
+        cyc += (0x8000 - pc) >> 1; pc = 0; sp = 0; return;
+      }
+      lastLn = ins.ln; pc += ins.size; cyc++;
+      let a, v, x;
+      switch (ins.mn) {
+        case 'nop': break;
+        case 'decfsz': a = tgt(ins); v = (rdA(a) - 1) & 255; put(ins, a, v); if (!v) skip(); break;
+        case 'bra': pc = ins.tgt; cyc++; break;
+        case 'goto': pc = ins.tgt; cyc++; break;
+        case 'btfss': if ((rdA(tgt(ins)) >> ins.b) & 1) skip(); break;
+        case 'btfsc': if (!((rdA(tgt(ins)) >> ins.b) & 1)) skip(); break;
+        case 'movlw': mem[0xFE8] = ins.k; break;
+        case 'movwf': wrA(tgt(ins), mem[0xFE8]); break;
+        case 'call': push(pc); if (ins.s) { shW = mem[0xFE8]; shS = mem[0xFD8]; shB = mem[0xFE0]; } pc = ins.tgt; cyc++; break;
+        case 'rcall': push(pc); pc = ins.tgt; cyc++; break;
+        case 'return': pc = pop(); if (ins.s) restore(); cyc++; break;
+        case 'retlw': mem[0xFE8] = ins.k; pc = pop(); cyc++; break;
+        case 'retfie': pc = pop(); r.INTCON |= 0x80; if (ins.s) restore(); cyc++; break;
+        case 'incf': a = tgt(ins); put(ins, a, addF(rdA(a), 1, 0)); break;
+        case 'decf': a = tgt(ins); put(ins, a, addF(rdA(a), 255, 0)); break;
+        case 'incfsz': a = tgt(ins); v = (rdA(a) + 1) & 255; put(ins, a, v); if (!v) skip(); break;
+        case 'infsnz': a = tgt(ins); v = (rdA(a) + 1) & 255; put(ins, a, v); if (v) skip(); break;
+        case 'dcfsnz': a = tgt(ins); v = (rdA(a) - 1) & 255; put(ins, a, v); if (v) skip(); break;
+        case 'movf': a = tgt(ins); v = rdA(a); setZN(v); put(ins, a, v); break;
+        case 'addwf': a = tgt(ins); put(ins, a, addF(rdA(a), mem[0xFE8], 0)); break;
+        case 'addwfc': a = tgt(ins); put(ins, a, addF(rdA(a), mem[0xFE8], mem[0xFD8] & 1)); break;
+        case 'subwf': a = tgt(ins); put(ins, a, addF(rdA(a), (~mem[0xFE8]) & 255, 1)); break;
+        case 'subwfb': a = tgt(ins); put(ins, a, addF(rdA(a), (~mem[0xFE8]) & 255, mem[0xFD8] & 1)); break;
+        case 'subfwb': a = tgt(ins); put(ins, a, addF(mem[0xFE8], (~rdA(a)) & 255, mem[0xFD8] & 1)); break;
+        case 'andwf': a = tgt(ins); v = rdA(a) & mem[0xFE8]; setZN(v); put(ins, a, v); break;
+        case 'iorwf': a = tgt(ins); v = rdA(a) | mem[0xFE8]; setZN(v); put(ins, a, v); break;
+        case 'xorwf': a = tgt(ins); v = rdA(a) ^ mem[0xFE8]; setZN(v); put(ins, a, v); break;
+        case 'comf': a = tgt(ins); v = (~rdA(a)) & 255; setZN(v); put(ins, a, v); break;
+        case 'swapf': a = tgt(ins); x = rdA(a); put(ins, a, ((x << 4) | (x >> 4)) & 255); break;
+        case 'rlcf': a = tgt(ins); x = rdA(a); v = ((x << 1) | (mem[0xFD8] & 1)) & 255; mem[0xFD8] = (mem[0xFD8] & ~1) | (x >> 7); setZN(v); put(ins, a, v); break;
+        case 'rrcf': a = tgt(ins); x = rdA(a); v = (x >> 1) | ((mem[0xFD8] & 1) << 7); mem[0xFD8] = (mem[0xFD8] & ~1) | (x & 1); setZN(v); put(ins, a, v); break;
+        case 'rlncf': a = tgt(ins); x = rdA(a); v = ((x << 1) | (x >> 7)) & 255; setZN(v); put(ins, a, v); break;
+        case 'rrncf': a = tgt(ins); x = rdA(a); v = ((x >> 1) | (x << 7)) & 255; setZN(v); put(ins, a, v); break;
+        case 'clrf': wrA(tgt(ins), 0); mem[0xFD8] |= 4; break;
+        case 'setf': wrA(tgt(ins), 255); break;
+        case 'negf': a = tgt(ins); wrA(a, addF(0, (~rdA(a)) & 255, 1)); break;
+        case 'cpfseq': if (rdA(tgt(ins)) === mem[0xFE8]) skip(); break;
+        case 'cpfsgt': if (rdA(tgt(ins)) > mem[0xFE8]) skip(); break;
+        case 'cpfslt': if (rdA(tgt(ins)) < mem[0xFE8]) skip(); break;
+        case 'tstfsz': if (!rdA(tgt(ins))) skip(); break;
+        case 'mulwf': v = rdA(tgt(ins)) * mem[0xFE8]; mem[0xFF3] = v & 255; mem[0xFF4] = v >> 8; break;
+        case 'bcf': a = tgt(ins); wrA(a, rdA(a) & ~(1 << ins.b)); break;
+        case 'bsf': a = tgt(ins); wrA(a, rdA(a) | (1 << ins.b)); break;
+        case 'btg': a = tgt(ins); wrA(a, rdA(a) ^ (1 << ins.b)); break;
+        case 'addlw': mem[0xFE8] = addF(mem[0xFE8], ins.k, 0); break;
+        case 'sublw': mem[0xFE8] = addF(ins.k, (~mem[0xFE8]) & 255, 1); break;
+        case 'andlw': v = mem[0xFE8] & ins.k; setZN(v); mem[0xFE8] = v; break;
+        case 'iorlw': v = mem[0xFE8] | ins.k; setZN(v); mem[0xFE8] = v; break;
+        case 'xorlw': v = mem[0xFE8] ^ ins.k; setZN(v); mem[0xFE8] = v; break;
+        case 'mullw': v = mem[0xFE8] * ins.k; mem[0xFF3] = v & 255; mem[0xFF4] = v >> 8; break;
+        case 'movlb': mem[0xFE0] = ins.k; break;
+        case 'lfsr': setFsr(ins.n, ins.k); cyc++; break;
+        case 'movff': v = rdA(res1(ins.fs)); wrA(res1(ins.fd), v); cyc++; break;
+        case 'bc': if (mem[0xFD8] & 1) { pc = ins.tgt; cyc++; } break;
+        case 'bnc': if (!(mem[0xFD8] & 1)) { pc = ins.tgt; cyc++; } break;
+        case 'bz': if (mem[0xFD8] & 4) { pc = ins.tgt; cyc++; } break;
+        case 'bnz': if (!(mem[0xFD8] & 4)) { pc = ins.tgt; cyc++; } break;
+        case 'bn': if (mem[0xFD8] & 16) { pc = ins.tgt; cyc++; } break;
+        case 'bnn': if (!(mem[0xFD8] & 16)) { pc = ins.tgt; cyc++; } break;
+        case 'bov': if (mem[0xFD8] & 8) { pc = ins.tgt; cyc++; } break;
+        case 'bnov': if (!(mem[0xFD8] & 8)) { pc = ins.tgt; cyc++; } break;
+        case 'tblrd': case 'tblwt': { let p = tblp(); if (ins.k === 3) p++; if (ins.mn === 'tblrd') mem[0xFF5] = p < 0x8000 ? rom[p] : 0; if (ins.k === 1) p++; else if (ins.k === 2) p--; setTblp(p); cyc++; break; }
+        case 'push': push(pc); break;
+        case 'pop': if (!sp) throw err('POP with an empty stack'); sp--; break;
+        case 'daw': { let w = mem[0xFE8], c = mem[0xFD8] & 1; if ((w & 15) > 9 || (mem[0xFD8] & 2)) w += 6; if (w > 0x9F || c) { w += 0x60; c = 1; } mem[0xFE8] = w & 255; mem[0xFD8] = (mem[0xFD8] & ~1) | (c || w > 255 ? 1 : 0); break; }
+        case 'sleep': sleeping = true; break;
+        case 'clrwdt': break;
+        case 'reset': pc = 0; sp = 0; break;
+      }
+      if (pcw) { pcw = false; cyc++; }
+    }
+    actx = { view: () => ({ pc, W:mem[0xFE8], S:mem[0xFD8], BSR:mem[0xFE0], sp, ln:lastLn, next:(code[pc >> 1] || {}).ln || 0, paused:actl.paused, sleeping,
+      vars:prog.vars.map(v => ({ name:v.name, val:mem[v.addr] })) }) };
+    for (;;) {
+      if (actl.paused) {
+        if (actl.step > 0) { actl.step--; if (pending()) vector(); else { step(); flush(); } }
+        await sleep(30); if (stopReq) throw STOP; t0 = now() - M.vt / 1000 / M.speed; lastMacro = now(); continue;
+      }
+      for (let i = 0; i < 3000; i++) { step(); if (cyc >= 32) { flush(); if (pending()) vector(); } }
+      flush(); if (pending()) vector();
+      await sync();
+    }
+  }
+  M.runAsm = async (src) => {
+    await M.stop();
+    const prog = assemble(src);
+    reset(prog); B = null; isrs = []; stopReq = false; actl.paused = false; actl.step = 0;
+    for (const h of prog.hints) warn(h, h);
+    const job = (async () => {
+      M.running = true; t0 = now(); lastMacro = t0;
+      try { await cpu(prog); return { done:true }; }
+      catch (e) { if (e === STOP) return { stopped:true }; throw e; }
+      finally { M.running = false; }
+    })();
+    current = job.catch(() => {});
+    const res = await job; current = null; return res;
+  };
+
+  M.rxPush = s => { for (const ch of s) rxq.push(ch.charCodeAt(0) & 255); };
+  M.key = (k, on) => { if (on) M.keys.add(k); else M.keys.delete(k); };
+  M.press = (i, on) => { if (M.btn[i] === (on ? 1 : 0)) return; M.btn[i] = on ? 1 : 0; M.btnT[i] = M.vt; };
+  M.clear = () => reset(null);
+  M.regs = r; M.compile = compile; M.curLine = () => (B ? B.L : 0);
+  return M;
+}
+
+return { compile, assemble, createMachine, REGS, BIT_ALIAS, ADDR };
+})();
+
+
+</script>
+<script>
+const HDR = `#include <xc.h>
+#pragma config FOSC = HS, WDT = OFF, LVP = OFF, PBADEN = OFF
+#define _XTAL_FREQ 20000000      // 20 MHz crystal
+`;
+const SEGTAB = `const unsigned char SEG[10] = {      // common cathode, bit0 = a ... bit6 = g
+    0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
+};`;
+const LCDLIB = `#define RS  LATEbits.LATE0
+#define EN  LATEbits.LATE1
+
+void lcd_cmd(unsigned char c) {
+    RS = 0;  LATD = c;              // command byte on RD0-RD7
+    EN = 1;  __delay_us(1);  EN = 0; // falling edge of E latches it
+    __delay_ms(2);
+}
+
+void lcd_data(unsigned char d) {
+    RS = 1;  LATD = d;              // character byte
+    EN = 1;  __delay_us(1);  EN = 0;
+    __delay_us(50);
+}
+
+void lcd_init(void) {
+    TRISD = 0x00;  TRISE = 0x00;
+    __delay_ms(20);                 // LCD power-up time
+    lcd_cmd(0x38);                  // 8-bit bus, 2 lines, 5x8 font
+    lcd_cmd(0x0C);                  // display ON, cursor OFF
+    lcd_cmd(0x06);                  // cursor moves right after each char
+    lcd_cmd(0x01);                  // clear screen
+}
+
+void lcd_goto(unsigned char row, unsigned char col) {
+    lcd_cmd((row == 0 ? 0x80 : 0xC0) + col);
+}
+
+void lcd_print(const char *s) {
+    while (*s) lcd_data(*s++);
+}`;
+const ADCFN = `unsigned int read_adc(unsigned char ch) {
+    ADCON0bits.CHS = ch;            // select the channel
+    __delay_us(10);                 // acquisition time
+    ADCON0bits.GO = 1;              // start the conversion
+    while (ADCON0bits.GO);          // GO returns to 0 when done
+    return ((unsigned int)ADRESH << 8) | ADRESL;   // 10-bit result
+}`;
+
+const LESSONS = [
+{ id: 'overview', title: 'Meet the PIC18F4550', goal: 'Find your way around the chip and the trainer board, and drive your first output.',
+  body: `<p>The PIC18F4550 is an 8-bit microcontroller from Microchip with 32&nbsp;KB of flash, 2&nbsp;KB of RAM, a 10-bit ADC, four timers, a UART and USB. On this trainer it runs from a <b>20&nbsp;MHz crystal</b>, so one instruction cycle takes 4&nbsp;/&nbsp;20&nbsp;MHz = <b>0.2&nbsp;µs</b>.</p>
+<h3>Three registers per port</h3>
+<p>Every I/O port (A–E) is controlled by three registers. Learn these and you can drive almost anything.</p>
+<table class="t"><tr><th>Register</th><th>What it does</th></tr>
+<tr><td><code>TRISx</code></td><td>Direction. <b>1 = Input</b>, <b>0 = Output</b> (think “1 looks like I”).</td></tr>
+<tr><td><code>LATx</code></td><td>Output latch. Write here to set output pins high or low.</td></tr>
+<tr><td><code>PORTx</code></td><td>Pin level. Read here to see what is on the pins.</td></tr></table>
+<p>You can write a whole port (<code>LATD = 0x0F;</code>) or one bit (<code>LATDbits.LATD3 = 1;</code>).</p>
+<h3>What is wired to what</h3>
+<table class="t"><tr><th>Pins</th><th>Connected to</th></tr>
+<tr><td>RD0–RD7</td><td>8 LEDs (active high), also the 7-segment segments and the LCD data bus</td></tr>
+<tr><td>RA4, RA5</td><td>7-segment digit enables (tens, units)</td></tr>
+<tr><td>RE0, RE1</td><td>LCD RS and E (R/W tied to ground)</td></tr>
+<tr><td>RB0–RB3</td><td>Push buttons SW1–SW4, active low with pull-ups (pressed = 0)</td></tr>
+<tr><td>RB4–RB7</td><td>DIP switches (ON = 1)</td></tr>
+<tr><td>RC2</td><td>Piezo buzzer</td></tr>
+<tr><td>RA0 / AN0, RA1 / AN1</td><td>Potentiometer, light sensor (LDR)</td></tr>
+<tr><td>RC6, RC7</td><td>UART TX / RX → serial monitor</td></tr></table>
+<p>Press <b>Run</b>. The pattern <code>0b10100101</code> appears on the LEDs: bit 7 on the left, bit 0 on the right. The coloured dots on the chip show each pin: red = output high, dark = output low, blue ring = input.</p>`,
+  tasks: ['Change the pattern so only the four left LEDs light.', 'Write the same pattern in hexadecimal instead of binary.', 'Make RD0 an input (TRISD = 0x01) and watch what happens to that LED.'],
+  code: HDR + `
+void main(void) {
+    TRISD = 0x00;          // all PORTD pins are outputs
+    LATD  = 0b10100101;    // 1 = LED on, 0 = LED off
+
+    while (1) {
+        // a microcontroller program never ends
+    }
+}
+` },
+{ id: 'blink', title: 'Blink an LED', goal: 'Toggle one output pin with a delay: the “Hello, world” of embedded systems.',
+  body: `<p>To blink, set the pin high, wait, set it low, wait, and repeat forever inside <code>while(1)</code>.</p>
+<p><code>__delay_ms()</code> is provided by XC8. It needs <code>_XTAL_FREQ</code> defined so it knows how many instruction cycles make one millisecond, and its argument must be a <b>constant</b>.</p>
+<pre class="snip">LATDbits.LATD0 = 1;   // only RD0 changes
+LATD = 0x01;          // whole port: RD1–RD7 forced to 0</pre>
+<p>Writing a single bit leaves the other seven pins alone. That matters once other hardware shares the port.</p>
+<p>Why <code>LAT</code> and not <code>PORT</code> for outputs? Writing <code>PORT</code> on a PIC18 does a read-modify-write of the actual pin levels, which can corrupt neighbouring bits when a pin is heavily loaded. <code>LAT</code> always writes what you meant.</p>`,
+  tasks: ['Blink twice as fast.', 'Blink RD0 and RD7 alternately, like level-crossing lights.', 'Make a heartbeat: two quick flashes, then a long pause.', 'Replace both writes with one line: LATDbits.LATD0 = !LATDbits.LATD0;'],
+  code: HDR + `
+void main(void) {
+    TRISDbits.TRISD0 = 0;      // RD0 is an output
+
+    while (1) {
+        LATDbits.LATD0 = 1;    // LED on
+        __delay_ms(500);
+        LATDbits.LATD0 = 0;    // LED off
+        __delay_ms(500);
+    }
+}
+` },
+{ id: 'running-light', title: 'Running lights', goal: 'Use variables and the shift operator to animate a pattern across PORTD.',
+  body: `<p>A single lit bit moves across the port when you shift it: <code>pattern &lt;&lt;= 1</code> moves every bit one place left.</p>
+<p>An <code>unsigned char</code> holds 8 bits (0–255). Shift <code>0x80</code> left once more and the 1 falls off the end, leaving <code>0x00</code>. That is how the code knows to start again.</p>
+<table class="t"><tr><th>XC8 type</th><th>Size</th><th>Range</th></tr>
+<tr><td><code>unsigned char</code></td><td>8 bit</td><td>0 … 255</td></tr>
+<tr><td><code>int</code></td><td>16 bit</td><td>−32768 … 32767</td></tr>
+<tr><td><code>unsigned int</code></td><td>16 bit</td><td>0 … 65535</td></tr>
+<tr><td><code>unsigned long</code></td><td>32 bit</td><td>0 … 4 294 967 295</td></tr></table>
+<p>Note that <code>int</code> is only 16 bits on XC8, not 32 as on a PC. The simulator follows the same rule.</p>`,
+  tasks: ['Make the light bounce back and forth (Knight Rider style).', 'Run two lights from the outside towards the middle.', 'Use SW1 to choose the direction (preview of the next lesson).'],
+  code: HDR + `
+void main(void) {
+    unsigned char pattern = 0x01;
+    TRISD = 0x00;
+
+    while (1) {
+        LATD = pattern;
+        __delay_ms(150);
+        pattern = pattern << 1;              // next LED to the left
+        if (pattern == 0) pattern = 0x01;    // fell off RD7: start again
+    }
+}
+` },
+{ id: 'button', title: 'Read a push button', goal: 'Configure an input pin and react to a switch.',
+  body: `<p>The buttons pull their pin to ground when pressed and a resistor pulls it up when released, so the logic is <b>active low</b>:</p>
+<table class="t"><tr><th>Button</th><th>Pin reads</th></tr><tr><td>Released</td><td>1</td></tr><tr><td>Pressed</td><td>0</td></tr></table>
+<p>Read inputs from <code>PORT</code>, never <code>LAT</code>. <code>#define</code> gives pins meaningful names so the code reads like the circuit.</p>
+<p><b>Watch out:</b> RB0–RB4 are also analog inputs. With <code>PBADEN = ON</code> they start up as analog and always read 0, so every button looks pressed. The config line at the top sets <code>PBADEN = OFF</code>. Try removing it and pressing Run.</p>
+<p>Press SW1 on the board (or hold key <b>1</b>).</p>`,
+  tasks: ['Light all eight LEDs while SW2 is held.', 'SW1 turns the LED on, SW2 turns it off (it stays put after you let go).', 'Show the four DIP switches RB4–RB7 on LEDs RD4–RD7.'],
+  code: HDR + `
+#define SW1  PORTBbits.RB0
+#define LED  LATDbits.LATD0
+
+void main(void) {
+    TRISBbits.TRISB0 = 1;    // RB0 input  (button)
+    TRISDbits.TRISD0 = 0;    // RD0 output (LED)
+
+    while (1) {
+        if (SW1 == 0)        // pressed reads 0
+            LED = 1;
+        else
+            LED = 0;
+    }
+}
+` },
+{ id: 'counter', title: 'Debounced counter', goal: 'Count button presses reliably and show the count in binary.',
+  body: `<p>Mechanical contacts <b>bounce</b>: for a few milliseconds after you press, the pin flips between 0 and 1 several times. A fast loop sees each flip as a new press. The simulator models this (turn <i>Switch bounce</i> off under the board to compare).</p>
+<p>The cure has three steps:</p>
+<ol><li>See the pin go low.</li><li>Wait about 20&nbsp;ms, then check it is <i>still</i> low.</li><li>Do the action, then wait for the release so one press counts once.</li></ol>
+<p>The count is shown in binary on the LEDs: RD0 is worth 1, RD1 is 2, RD2 is 4, and so on.</p>`,
+  tasks: ['Delete the 20 ms debounce and both checks. Press SW1 a few times and see what goes wrong.', 'Add SW3 to count down.', 'Stop the count at 15 instead of letting it roll over at 255.'],
+  code: HDR + `
+void main(void) {
+    unsigned char count = 0;
+    TRISB = 0xFF;            // PORTB inputs
+    TRISD = 0x00;            // PORTD outputs
+    LATD = 0;
+
+    while (1) {
+        if (PORTBbits.RB0 == 0) {             // SW1 seems pressed
+            __delay_ms(20);                    // wait out the bounce
+            if (PORTBbits.RB0 == 0) {          // still pressed: real press
+                count++;
+                LATD = count;                  // show in binary
+                while (PORTBbits.RB0 == 0);    // wait for release
+            }
+        }
+        if (PORTBbits.RB1 == 0) {             // SW2 clears
+            count = 0;
+            LATD = 0;
+        }
+    }
+}
+` },
+{ id: 'seven-seg', title: '7-segment display', goal: 'Use a look-up table to show digits 0–9.',
+  body: `<p>Each segment is one LED. With a <b>common-cathode</b> display a 1 lights the segment. Bit 0 drives segment <b>a</b>, bit 6 drives <b>g</b> and bit 7 the decimal point.</p>
+<pre class="snip">    a
+  f   b        "3" = a b c d g
+    g              = 0b01001111 = 0x4F
+  e   c
+    d   . dp</pre>
+<p>Rather than working out the pattern every time, store all ten patterns in a <code>const</code> array and index it with the digit: <code>LATD = SEG[n];</code>. Because the array is <code>const</code>, XC8 keeps it in flash and leaves RAM free.</p>
+<p>The display shares PORTD with the LEDs, so the LEDs show the same bit pattern. A digit only lights while its enable pin (RA5 for the right digit) is high.</p>`,
+  tasks: ['Count down from 9 to 0.', 'Add patterns for A, b, C, d, E, F and count in hexadecimal.', 'Light the decimal point on odd numbers.'],
+  code: HDR + `
+${SEGTAB}
+
+void main(void) {
+    unsigned char n = 0;
+    TRISD = 0x00;               // segments a-g, dp
+    TRISAbits.TRISA5 = 0;       // RA5 enables the units digit
+    LATAbits.LATA5 = 1;
+
+    while (1) {
+        LATD = SEG[n];
+        __delay_ms(700);
+        n++;
+        if (n > 9) n = 0;
+    }
+}
+` },
+{ id: 'multiplex', title: 'Two-digit multiplexing', goal: 'Show 00–99 on two digits that share one data bus.',
+  body: `<p>Both digits are wired to the same eight segment lines. To show two different numbers, light them <b>one at a time</b>, fast: tens for 5&nbsp;ms, units for 5&nbsp;ms, and repeat. At 100 refreshes a second your eye blends them into a steady display. This is called <b>multiplexing</b>.</p>
+<p>Split a number into digits with integer division and remainder:</p>
+<pre class="snip">value / 10   // 47 → 4  (tens)
+value % 10   // 47 → 7  (units)</pre>
+<p>Order matters. Turn the enable <b>off</b> before changing <code>LATD</code>, otherwise the old digit briefly shows the new pattern and you get faint “ghost” segments.</p>`,
+  tasks: ['Increase the delays in show() to 50 ms and watch the flicker appear.', 'Swap the order of LATD = … and DIG_TENS = 0 to see ghosting.', 'Make SW1 add one and SW2 subtract one.'],
+  code: HDR + `
+${SEGTAB}
+
+#define DIG_TENS   LATAbits.LATA4
+#define DIG_UNITS  LATAbits.LATA5
+
+void show(unsigned char value) {
+    LATD = SEG[value / 10];  DIG_TENS = 1;   __delay_ms(5);  DIG_TENS = 0;
+    LATD = SEG[value % 10];  DIG_UNITS = 1;  __delay_ms(5);  DIG_UNITS = 0;
+}
+
+void main(void) {
+    unsigned char count = 0, i;
+    TRISD = 0x00;
+    TRISAbits.TRISA4 = 0;
+    TRISAbits.TRISA5 = 0;
+
+    while (1) {
+        for (i = 0; i < 25; i++)    // 25 x 10 ms = 250 ms per number
+            show(count);
+        count++;
+        if (count > 99) count = 0;
+    }
+}
+` },
+{ id: 'buzzer', title: 'Sound a buzzer', goal: 'Make tones by toggling a pin at audio frequencies.',
+  body: `<p>A piezo buzzer clicks every time its pin changes. Toggle it 1000 times a second and you hear a 1&nbsp;kHz tone. One cycle is high for half the period and low for the other half:</p>
+<pre class="snip">f = 1 kHz  →  period 1000 µs  →  500 µs high + 500 µs low
+f = 2 kHz  →  period  500 µs  →  250 µs high + 250 µs low</pre>
+<p>Duration is the number of cycles divided by the frequency, so 300 cycles at 1&nbsp;kHz last 300&nbsp;ms.</p>
+<p>Turn on <b>Sound</b> under the board to hear it. The board shows the measured frequency next to the buzzer.</p>`,
+  tasks: ['Make an ambulance siren that slides between two tones.', 'Beep once each time SW1 is pressed.', 'Play the first notes of a scale: C 262 Hz, D 294 Hz, E 330 Hz (work out the half-periods).'],
+  code: HDR + `
+#define BUZZER  LATCbits.LATC2
+
+void beep_1k(unsigned int ms) {       // 1 kHz for 'ms' milliseconds
+    unsigned int i;
+    for (i = 0; i < ms; i++) {
+        BUZZER = 1;  __delay_us(500);
+        BUZZER = 0;  __delay_us(500);
+    }
+}
+
+void beep_2k(unsigned int ms) {       // 2 kHz
+    unsigned int i;
+    for (i = 0; i < ms * 2; i++) {
+        BUZZER = 1;  __delay_us(250);
+        BUZZER = 0;  __delay_us(250);
+    }
+}
+
+void main(void) {
+    TRISCbits.TRISC2 = 0;
+    while (1) {
+        beep_1k(300);  __delay_ms(100);
+        beep_2k(300);  __delay_ms(600);   // two-tone alarm
+    }
+}
+` },
+{ id: 'adc', title: 'Read the potentiometer (ADC)', goal: 'Convert a voltage to a number and display it as a bar graph.',
+  body: `<p>The 10-bit ADC turns 0–5&nbsp;V into a number from 0 to 1023, so one step is about 4.9&nbsp;mV.</p>
+<table class="t"><tr><th>Register</th><th>Set it to</th></tr>
+<tr><td><code>ADCON1</code></td><td><code>0x0E</code>: only AN0 analog, Vref = VDD / VSS</td></tr>
+<tr><td><code>ADCON2</code></td><td><code>0b10101110</code>: right-justified, 12 TAD acquisition, clock Fosc/64</td></tr>
+<tr><td><code>ADCON0</code></td><td>Channel in CHS, ADON = 1 to power up, GO = 1 to convert</td></tr></table>
+<p>Right-justified means the result sits in the low 10 bits of <code>ADRESH:ADRESL</code>: two bits in ADRESH, eight in ADRESL. Combine them with a shift and OR.</p>
+<p>Turn the <b>AN0</b> knob under the board while the program runs.</p>`,
+  tasks: ['Light the LEDs in binary with the top 8 bits of the result (value >> 2).', 'Read AN1 (the light sensor) instead. Change ADCON1 so AN1 is analog too.', 'Beep when the value goes above 900.'],
+  code: HDR + `
+${ADCFN}
+
+void main(void) {
+    unsigned int value;
+    unsigned char n;
+    TRISAbits.TRISA0 = 1;
+    TRISD = 0x00;
+    ADCON1 = 0x0E;           // AN0 analog, everything else digital
+    ADCON2 = 0b10101110;     // right-justified, 12 TAD, Fosc/64
+    ADCON0bits.ADON = 1;     // power up the ADC
+
+    while (1) {
+        value = read_adc(0);         // 0 ... 1023
+        n = value / 114;             // 0 ... 8 LEDs
+        LATD = (1 << n) - 1;         // bar graph
+        __delay_ms(50);
+    }
+}
+` },
+{ id: 'timer0', title: 'Accurate delays with Timer0', goal: 'Use a hardware timer instead of a software delay.',
+  body: `<p>Timer0 counts instruction cycles (Fosc/4) through a prescaler and sets <code>TMR0IF</code> when it overflows. In 16-bit mode it overflows after 65536 counts.</p>
+<pre class="snip">Fcy        = 20 MHz / 4   = 5 MHz  (0.2 µs)
+prescaler  1:128          → 25.6 µs per count
+1 s        = 1 / 25.6 µs  = 39 062 counts
+preload    = 65536 − 39062 = 26474 = 0x676A</pre>
+<table class="t"><tr><th>T0CON bit</th><th>Meaning</th></tr>
+<tr><td>7 TMR0ON</td><td>1 = timer running</td></tr><tr><td>6 T08BIT</td><td>0 = 16-bit mode</td></tr>
+<tr><td>5 T0CS</td><td>0 = count instruction cycles</td></tr><tr><td>3 PSA</td><td>0 = use the prescaler</td></tr>
+<tr><td>2–0 T0PS</td><td>110 = 1:128</td></tr></table>
+<p>Write <code>TMR0H</code> <b>before</b> <code>TMR0L</code>: the high byte is buffered and loaded at the same moment as the low byte.</p>`,
+  tasks: ['Change the preload for a 0.5 s blink.', 'Use prescaler 1:256 and recalculate the preload for 1 s.', 'Count seconds on the 7-segment display.'],
+  code: HDR + `
+void delay_1s(void) {
+    TMR0H = 0x67;                   // preload 0x676A (high byte first)
+    TMR0L = 0x6A;
+    INTCONbits.TMR0IF = 0;
+    T0CONbits.TMR0ON = 1;
+    while (INTCONbits.TMR0IF == 0); // wait for the overflow
+    T0CONbits.TMR0ON = 0;
+}
+
+void main(void) {
+    TRISD = 0x00;
+    LATD = 0x0F;
+    T0CON = 0b00000110;   // off, 16-bit, Fosc/4, prescaler 1:128
+
+    while (1) {
+        LATD = ~LATD;     // swap the two halves
+        delay_1s();
+    }
+}
+` },
+{ id: 'interrupt', title: 'External interrupt (INT0)', goal: 'React to a button instantly while the main loop is busy.',
+  body: `<p>Polling only notices a button when the loop gets round to checking it. An <b>interrupt</b> makes the hardware stop <code>main()</code>, run your interrupt function, then carry on where it left off.</p>
+<p>RB0 doubles as <b>INT0</b>. To use it:</p>
+<ol><li>Choose the edge: <code>INTEDG0 = 0</code> for falling (the moment you press).</li><li>Clear the flag <code>INT0IF</code>, then enable <code>INT0IE</code>.</li><li>Turn on global interrupts with <code>GIE = 1</code>.</li><li>In the ISR, check the flag, do the work, and <b>clear the flag</b>. If you forget, the ISR runs again forever.</li></ol>
+<p>In XC8 v2 the ISR is written <code>void __interrupt() isr(void)</code>. Older XC8 versions used <code>void interrupt isr(void)</code>. The simulator accepts both.</p>`,
+  tasks: ['Press SW1 quickly several times. Sometimes RD7 toggles twice: that is bounce. Fix it.', 'Use INT1 (SW2 on RB1) to reset the pattern. It uses INTCON3 and INTEDG1.', 'Comment out INT0IF = 0 and see what happens.'],
+  code: HDR + `
+void __interrupt() isr(void) {
+    if (INTCONbits.INT0IE && INTCONbits.INT0IF) {
+        LATDbits.LATD7 = !LATDbits.LATD7;    // toggle RD7 immediately
+        INTCONbits.INT0IF = 0;               // clear the flag!
+    }
+}
+
+void main(void) {
+    unsigned char i = 0;
+    TRISD = 0x00;
+    LATD = 0;
+    TRISBbits.TRISB0 = 1;
+
+    INTCON2bits.INTEDG0 = 0;    // falling edge = press
+    INTCONbits.INT0IF = 0;
+    INTCONbits.INT0IE = 1;      // enable INT0
+    INTCONbits.GIE = 1;         // enable interrupts globally
+
+    while (1) {                 // busy work: slow pattern on RD0-RD3
+        LATD = (LATD & 0xF0) | (1 << i);
+        i = (i + 1) & 0x03;
+        __delay_ms(400);
+    }
+}
+` },
+{ id: 'lcd', title: '16×2 character LCD', goal: 'Drive an HD44780 LCD over an 8-bit bus.',
+  body: `<p>The LCD has its own controller (HD44780). You send it <b>commands</b> with RS&nbsp;=&nbsp;0 and <b>characters</b> with RS&nbsp;=&nbsp;1. Put the byte on RD0–RD7 and pulse E: the LCD reads the bus on the falling edge.</p>
+<table class="t"><tr><th>Command</th><th>Effect</th></tr>
+<tr><td><code>0x38</code></td><td>8-bit bus, 2 lines, 5×8 dots</td></tr><tr><td><code>0x0C</code></td><td>Display on, cursor off</td></tr>
+<tr><td><code>0x06</code></td><td>Move right after each character</td></tr><tr><td><code>0x01</code></td><td>Clear (needs about 2 ms)</td></tr>
+<tr><td><code>0x80 + col</code></td><td>Go to row 0, column col</td></tr><tr><td><code>0xC0 + col</code></td><td>Go to row 1</td></tr></table>
+<p>Until it receives a function-set command the LCD shows a row of dark blocks, exactly like the real module. A character code is just its ASCII value, so <code>'0' + 7</code> prints <code>7</code>.</p>`,
+  tasks: ['Print your name and student ID.', 'Scroll a message across the top row.', 'Show which buttons are held, e.g. “SW: 1 _ 3 _”.'],
+  code: HDR + `
+${LCDLIB}
+
+void main(void) {
+    unsigned int n = 0;
+    lcd_init();
+    lcd_goto(0, 0);
+    lcd_print("Hello, UNITEN!");
+
+    while (1) {
+        lcd_goto(1, 0);
+        lcd_print("Count: ");
+        lcd_data('0' + (n / 100) % 10);
+        lcd_data('0' + (n / 10) % 10);
+        lcd_data('0' + n % 10);
+        n++;
+        if (n > 999) n = 0;
+        __delay_ms(250);
+    }
+}
+` },
+{ id: 'uart', title: 'Serial port and printf', goal: 'Send text to a PC through the UART.',
+  body: `<p>The EUSART sends bytes on RC6 (TX). Set the baud rate with <code>SPBRG</code>:</p>
+<pre class="snip">BRGH = 1:  baud = Fosc / (16 × (SPBRG + 1))
+           20 MHz / (16 × 130) = 9615 ≈ 9600 (0.16 % error)</pre>
+<p>XC8's <code>printf()</code> sends each character through a function called <code>putch()</code>, which you write yourself. Once that exists, <code>printf</code> works the same way as on a PC, which makes it a very handy debugging tool.</p>
+<p>Output appears in the <b>serial monitor</b> under the editor, with the baud rate the simulator works out from your registers.</p>`,
+  tasks: ['Print the voltage with two decimals, e.g. “2.47 V”.', 'Print a message only when the reading changes.', 'Print “SW1 pressed” each time SW1 is pressed.'],
+  code: HDR + `#include <stdio.h>
+
+${ADCFN}
+
+void uart_init(void) {
+    TRISCbits.TRISC6 = 0;      // TX
+    TRISCbits.TRISC7 = 1;      // RX
+    TXSTAbits.BRGH = 1;
+    SPBRG = 129;               // 9600 baud at 20 MHz
+    TXSTAbits.SYNC = 0;
+    RCSTAbits.SPEN = 1;        // serial port on
+    TXSTAbits.TXEN = 1;        // transmitter on
+}
+
+void putch(char c) {           // printf() calls this for every character
+    while (!TXSTAbits.TRMT);   // wait for the shift register to empty
+    TXREG = c;
+}
+
+void main(void) {
+    unsigned int value, mv;
+    uart_init();
+    ADCON1 = 0x0D;             // AN0 and AN1 analog
+    ADCON2 = 0b10101110;
+    ADCON0bits.ADON = 1;
+    printf("PIC18F4550 ready\\r\\n");
+
+    while (1) {
+        value = read_adc(0);
+        mv = (unsigned long)value * 5000 / 1023;
+        printf("AN0 = %4u  (%4u mV)   light = %u\\r\\n", value, mv, read_adc(1));
+        __delay_ms(500);
+    }
+}
+` },
+{ id: 'voltmeter', title: 'Mini project: digital voltmeter', goal: 'Combine the ADC, LCD, LEDs and buzzer into one instrument.',
+  body: `<p>This brings the course together: read AN0, convert to volts, show it on the LCD, draw a bar on the LEDs, and sound an alarm above 4.5&nbsp;V.</p>
+<p>XC8 can do floating point, but it is slow and large on an 8-bit chip. The usual trick is to work in <b>millivolts</b> with integers and print the decimal point yourself:</p>
+<pre class="snip">mv = value × 5000 / 1023     // use unsigned long: 1023 × 5000 &gt; 65535
+3271 mV → "3" "." "2" "7" → 3.27 V</pre>
+<p>Notice how the program is split into small functions, one job each. That makes it easy to test each part on its own.</p>`,
+  tasks: ['Show the reading as a percentage on row 1.', 'Hold SW1 to freeze the reading (a “HOLD” button).', 'Keep track of the minimum and maximum and show them when SW2 is pressed.'],
+  code: HDR + `
+${LCDLIB}
+
+${ADCFN}
+
+void beep(void) {
+    unsigned char i;
+    for (i = 0; i < 100; i++) {
+        LATCbits.LATC2 = 1;  __delay_us(250);
+        LATCbits.LATC2 = 0;  __delay_us(250);
+    }
+}
+
+void main(void) {
+    unsigned int value, mv;
+    TRISCbits.TRISC2 = 0;
+    ADCON1 = 0x0E;             // AN0 analog; RE0/RE1 digital for the LCD
+    ADCON2 = 0b10101110;
+    ADCON0bits.ADON = 1;
+    lcd_init();
+    lcd_goto(0, 0);
+    lcd_print("Voltmeter  AN0");
+
+    while (1) {
+        value = read_adc(0);
+        mv = (unsigned long)value * 5000 / 1023;
+
+        lcd_goto(1, 0);
+        lcd_print("V = ");
+        lcd_data('0' + mv / 1000);
+        lcd_data('.');
+        lcd_data('0' + (mv / 100) % 10);
+        lcd_data('0' + (mv / 10) % 10);
+        lcd_print(" V   ");
+
+        LATD = (1 << (value / 114)) - 1;   // bar (LCD is idle, so LEDs show it)
+        if (mv > 4500) beep();
+        __delay_ms(200);
+    }
+}
+` }
+];
+
+
+</script>

@@ -1,0 +1,816 @@
+<script>
+/* lesson text tweaks for the new layout */
+LESSONS.forEach(l => {
+  l.body = l.body
+    .replace('(turn <i>Switch bounce</i> off under the board to compare)', '(turn <i>Switch bounce</i> off in Settings to compare)')
+    .replace('Turn on <b>Sound</b> under the board to hear it.', 'Sound is on by default; switch it off in <b>Settings</b>.')
+    .replace('Turn the <b>AN0</b> knob under the board while the program runs.', 'Drag the blue <b>POT</b> knob on the board up or down while the program runs (or use the slider in Settings).')
+    .replace('in the <b>serial monitor</b> under the editor', 'in the <b>serial monitor</b> at the bottom of the code panel');
+});
+</script>
+<script>
+{
+const M = PicSim.createMachine();
+const $ = id => document.getElementById(id);
+const store = { get(k){ try { return localStorage.getItem(k); } catch(e){ return null; } }, set(k,v){ try { localStorage.setItem(k,v); } catch(e){} } };
+let done = new Set(JSON.parse(store.get('picl-done') || '[]'));
+let labDone = new Set(JSON.parse(store.get('picl-labdone') || '[]'));
+let cur = 0, running = false, errLine = 0, tab = 'overview', soundOn = store.get('picl-sound') !== '0';
+let prefLang = store.get('picl-lang') === 'asm' ? 'asm' : 'c', lang = prefLang;
+let mode = 'lesson', labI = 0, partI = 0;
+const isLab = () => mode === 'lab';
+const curLab = () => LABS[labI], curPart = () => LABS[labI].parts[partI];
+const ckey = () => isLab() ? `picl-lab-${curLab().id}-${partI}` : (lang === 'asm' ? 'picl-asm-' : 'picl-code-') + LESSONS[cur].id;
+const startCode = () => isLab() ? curPart().code : lang === 'asm' ? ASM[cur].code : LESSONS[cur].code;
+
+/* ---------- icons ---------- */
+const IC = {
+  home:'<path d="M4 11 12 4l8 7"/><path d="M6 9.5V20h4.5v-5h3v5H18V9.5"/>',
+  book:'<path d="M12 6.5C10 5 7 4.5 3.5 4.6v13c3.5-.1 6.5.4 8.5 1.9 2-1.5 5-2 8.5-1.9v-13C17 4.5 14 5 12 6.5zM12 6.5v13"/>',
+  chip:'<rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M10 3.5V7M14 3.5V7M10 17v3.5M14 17v3.5M3.5 10H7M3.5 14H7M17 10h3.5M17 14h3.5"/>',
+  doc:'<path d="M6 3.5h8l4 4v13H6z"/><path d="M14 3.5v4h4M9 12h6M9 15.5h6"/>',
+  gear:'<circle cx="12" cy="12" r="3"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M5.5 18.5l2.1-2.1M16.4 7.6l2.1-2.1"/><circle cx="12" cy="12" r="6.2"/>',
+  crystal:'<rect x="8" y="6" width="8" height="12" rx="1.2"/><path d="M5 8.5v7M19 8.5v7M12 2.5V6M12 18v3.5"/>',
+  led:'<path d="M8 13V8.5a4 4 0 0 1 8 0V13"/><path d="M6.5 13h11M10 13v7.5M14 13v5"/><path d="M18.5 4.5 20.5 3M19.5 8.5H22"/>',
+  seg:'<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9.5 6.5h5M9.5 12h5M9.5 17.5h5M8.5 7.5v3.5M15.5 7.5v3.5M8.5 13v3.5M15.5 13v3.5"/>',
+  lcd:'<rect x="2.5" y="6" width="19" height="12" rx="2"/><rect x="5" y="8.5" width="14" height="7" rx="1"/><path d="M7 12h1.5M10 12h1.5M13 12h1.5"/>',
+  buzzer:'<circle cx="10" cy="12" r="6"/><circle cx="10" cy="12" r="1.6"/><path d="M18 8.5a5 5 0 0 1 0 7M20.5 6a8.5 8.5 0 0 1 0 12"/>',
+  button:'<rect x="4" y="10" width="16" height="9" rx="2"/><path d="M8.5 10V8a3.5 3.5 0 0 1 7 0v2"/>',
+  dip:'<rect x="3" y="6" width="18" height="12" rx="1.5"/><rect x="6" y="8.5" width="3" height="7"/><rect x="10.5" y="8.5" width="3" height="7"/><rect x="15" y="8.5" width="3" height="7"/>',
+  knob:'<circle cx="12" cy="12" r="7.5"/><path d="M12 12 8.2 7.8"/><path d="M4 20.5l2-2M20 20.5l-2-2"/>',
+  sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2.5V5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3 7 7M17 17l1.7 1.7M5.3 18.7 7 17M17 7l1.7-1.7"/>',
+  serial:'<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10l3 2-3 2M12.5 15h4.5"/>',
+  play:'<path class="fill" d="M7.5 4.8v14.4L19 12z"/>',
+  restart:'<path d="M4.5 10.5A8 8 0 1 1 6 17"/><path d="M4 5v5.8h5.8"/>',
+  stop:'<rect class="fill" x="6.5" y="6.5" width="11" height="11" rx="1.5"/>',
+  copy:'<rect x="8" y="8" width="11.5" height="12.5" rx="1.6"/><path d="M15.5 5.2v-.4c0-.9-.7-1.6-1.6-1.6H6.1c-.9 0-1.6.7-1.6 1.6v9.6c0 .9.7 1.6 1.6 1.6h.4"/>',
+  expand:'<path d="M3 8V3h5M16 3h5v5M21 16v5h-5M8 21H3v-5"/>',
+  shrink:'<path d="M8 3v5H3M21 8h-5V3M16 21v-5h5M3 16h5v5"/>',
+  undo:'<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
+  plus:'<path d="M12 5v14M5 12h14"/>', minus:'<path d="M5 12h14"/>',
+  target:'<circle cx="12" cy="12" r="8.5"/><path class="fill" d="M12 5.2 14.2 12H9.8z"/><path d="M12 18.8 9.8 12h4.4z"/>',
+  wave:'<rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="M6.5 12h2.2l1.3-2.6 2 5.2 2-5.2 1.3 2.6h2.2"/>',
+  check:'<path d="m5 12.5 4.5 4.5L19 7.5"/>', x:'<path d="m6 6 12 12M18 6 6 18"/>',
+  left:'<path d="m15 5.5-6.5 6.5 6.5 6.5"/>', right:'<path d="m9 5.5 6.5 6.5L9 18.5"/>', down:'<path d="m6 9 6 6 6-6"/>',
+  trash:'<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/>',
+};
+const icon = (n, c='') => `<svg class="ic ${c}" viewBox="0 0 24 24" aria-hidden="true">${IC[n]}</svg>`;
+Object.assign(IC, {
+  flask:'<path d="M9 3h6M10 3v6l-5.5 9.5A1.6 1.6 0 0 0 5.9 21h12.2a1.6 1.6 0 0 0 1.4-2.5L14 9V3"/><path d="M7.5 15h9"/>',
+  keypad:'<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8.5 7.5h.01M12 7.5h.01M15.5 7.5h.01M8.5 12h.01M12 12h.01M15.5 12h.01M8.5 16.5h.01M12 16.5h.01M15.5 16.5h.01" stroke-width="2.6"/>',
+  motor:'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2"/><path d="M12 4v4M12 16v4M4 12h4M16 12h4"/>',
+  stepper:'<rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="12" cy="12" r="4.5"/><path d="M12 12l3-2.5"/>',
+  jumper:'<rect x="6" y="5" width="12" height="14" rx="2"/><path d="M9.5 9v6M14.5 9v6"/>',
+});
+/* ---------- parts of the PTK40A (board coordinates: 1100 x 640) ---------- */
+const PARTS = {
+  chip:   {t:'PIC18F4550', d:'8-bit MCU in the 40-pin ZIF socket.', c:'#e9a21c', ic:'chip', a:[130,150], box:[60,72,140,434], pins:'40-pin DIP'},
+  crystal:{t:'Crystal', d:'20 MHz: one instruction takes 0.2 µs.', c:'#8b5cf6', ic:'crystal', a:[130,525], box:[86,504,88,40], pins:'OSC1 · OSC2'},
+  leds:   {t:'8 LEDs', d:'Active high on PORTD. RD7 is on the left.', c:'#e0372a', ic:'led', a:[464,104], box:[270,86,384,82], pins:'RD0–RD7'},
+  ind:    {t:'Indicator LEDs', d:'One small LED per pin: RA1–RA3, RA5, RB4–RB7, RC2, RE0–RE2, ENC.', c:'#db2777', ic:'led', a:[464,190], box:[270,176,384,44], pins:'RA · RB · RC2 · RE'},
+  seg:    {t:'7-segment', d:'CD4511 decoders: BCD on RD0–RD3, latches on RE0 / RE1.', c:'#f86b1d', ic:'seg', a:[780,110], box:[674,60,212,186], pins:'RD0–3 · RE0 · RE1'},
+  lcd:    {t:'16×2 LCD', d:'HD44780: data RD0–RD7, RS RA2, E RA3, backlight RA1.', c:'#27a689', ic:'lcd', a:[522,262], box:[270,234,504,154], pins:'RD · RA2 · RA3'},
+  buzzer: {t:'Buzzer', d:'Active buzzer on RC2: high = sound (JP10 = BUZZER).', c:'#d4a106', ic:'buzzer', a:[980,96], box:[930,62,100,116], pins:'RC2'},
+  jp10:   {t:'Jumper JP10', d:'Connects RC2 to the buzzer or to PWM / motor enable. Click to change.', c:'#64748b', ic:'jumper', a:[980,200], box:[918,184,124,52], pins:'RC2 select'},
+  buttons:{t:'SW1–SW3', d:'Active low on RB0–RB2. Click or hold keys 1–3.', c:'#2563eb', ic:'button', a:[396,426], box:[282,400,228,124], pins:'RB0–RB2'},
+  keypad: {t:'4×4 keypad', d:'Rows RD4–RD7 (outputs), columns RB0–RB3 (inputs). Click the keys.', c:'#0e7490', ic:'keypad', a:[626,420], box:[528,394,196,214], pins:'RD4–7 · RB0–3'},
+  pot:    {t:'Analog AN0', d:'Pot or LM35, chosen by jumper. Drag the knob or the sensor.', c:'#1d4ed8', ic:'knob', a:[800,500], box:[752,474,172,148], pins:'RA0 / AN0'},
+  stepper:{t:'Stepper motor', d:'RB4–RB7 via the L293D, 1.8° per step, EN = RC2.', c:'#7c3aed', ic:'stepper', a:[872,300], box:[812,254,124,166], pins:'RB4–RB7'},
+  dcmotor:{t:'DC motor + encoder', d:'IN1 RB4, IN2 RB5, EN RC2. Slotted disc → T0CKI (RA4). Drag the disc.', c:'#b45309', ic:'motor', a:[1004,296], box:[944,254,128,166], pins:'RB4 · RB5 · RA4'},
+  motorjp:{t:'Jumpers JP20 / JP21', d:'Connect the L293D to the stepper or the DC motor. Click to change.', c:'#64748b', ic:'jumper', a:[940,448], box:[866,432,148,34], pins:'L293D select'},
+  uart:   {t:'UART', d:'TX RC6, RX RC7: the serial monitor is the terminal.', c:'#475569', ic:'serial', a:[300,598], box:[236,584,340,28], pins:'RC6 · RC7'},
+};
+const LP = [
+  {chip:'Runs your program from flash.', leds:'Shows 0b10100101: RD7 on the left.', lcd:0, crystal:0, buttons:0},
+  {chip:'TRISD bit 0 = 0 makes RD0 an output.', leds:'Only RD0 blinks: 500 ms on, 500 ms off.'},
+  {leds:'One lit bit moves left every 150 ms.', chip:'Each step moves the lit bit one place.'},
+  {leds:'RD0 follows the button.', buttons:'SW1 on RB0. Click and hold, or hold key 1.'},
+  {leds:'The count, in binary.', buttons:'SW1 counts up, SW2 clears.'},
+  {seg:'BCD on RD0–RD3; RE1 latches the right digit.', leds:'Show the same BCD bits.'},
+  {seg:'RE0 latches the tens, RE1 the units.', leds:'Show each BCD digit as it goes out.'},
+  {buzzer:'Active buzzer: RC2 high = sound.', jp10:'Must be on BUZZER for this lesson.'},
+  {leds:'Bar graph of the reading.', pot:'Drag the knob: 0–5 V on AN0.'},
+  {leds:'The two halves swap every second.', crystal:'Timer0 counts Fosc/4 = 5 MHz.'},
+  {leds:'RD7 toggles in the ISR; RD0–RD3 run in main().', buttons:'SW1 is also INT0. Press it any time.'},
+  {lcd:'Commands with RS = 0, characters with RS = 1.', chip:'RA2 = RS, RA3 = E, data on RD0–RD7.'},
+  {uart:'9600 baud: watch the serial monitor.', pot:'Read on AN0.'},
+  {leds:'Bar graph.', lcd:'Shows V = x.xx V.', buzzer:'Beeps above 4.5 V.', pot:'The voltage being measured.'},
+];
+const SECTIONS = [['Digital I/O',0,4],['Displays & sound',5,7],['Analog & timing',8,9],['Interrupts & comms',10,12],['Mini project',13,13]];
+const secOf = i => SECTIONS.find(s => i >= s[1] && i <= s[2])[0];
+
+/* ---------- board drawing ---------- */
+const BW = 1100, BH = 640;
+const LEFT = ['MCLR','RA0','RA1','RA2','RA3','RA4','RA5','RE0','RE1','RE2','VDD','VSS','OSC1','OSC2','RC0','RC1','RC2','VUSB','RD0','RD1'];
+const RIGHT = ['RB7','RB6','RB5','RB4','RB3','RB2','RB1','RB0','VDD','VSS','RD7','RD6','RD5','RD4','RC7','RC6','RC5','RC4','RD3','RD2'];
+const IND = [['A',1],['A',2],['A',3],['A',5],['B',4],['B',5],['B',6],['B',7],['C',2],['E',0],['E',1],['E',2],['ENC',0]];
+const KEYS = ['1','2','3','A','4','5','6','B','7','8','9','C','*','0','#','D'];
+function hseg(x,y,l,t){return `${x},${y+t/2} ${x+t/2},${y} ${x+l-t/2},${y} ${x+l},${y+t/2} ${x+l-t/2},${y+t} ${x+t/2},${y+t}`;}
+function vseg(x,y,l,t){return `${x+t/2},${y} ${x+t},${y+t/2} ${x+t},${y+l-t/2} ${x+t/2},${y+l} ${x},${y+l-t/2} ${x},${y+t/2}`;}
+function digit(id,ox,oy){
+  const T=9, s=[hseg(ox+5,oy,46,T),vseg(ox+47,oy+5,45,T),vseg(ox+47,oy+50,45,T),hseg(ox+5,oy+91,46,T),vseg(ox,oy+50,45,T),vseg(ox,oy+5,45,T),hseg(ox+5,oy+45.5,46,T)];
+  return `<g transform="skewX(-6) translate(${oy*0.105},0)">${s.map((p,i)=>`<polygon points="${p}" fill="#3a0f0c"/><polygon id="${id}s${i}" points="${p}" fill="#ff4a3a" opacity="0"/>`).join('')}<circle cx="${ox+62}" cy="${oy+98}" r="4.5" fill="#3a0f0c"/><circle id="${id}s7" cx="${ox+62}" cy="${oy+98}" r="4.5" fill="#ff4a3a" opacity="0"/></g>`;
+}
+const MONO = 'font-family="JetBrains Mono, monospace"';
+const lab = (x,y,t,o='') => `<text x="${x}" y="${y}" text-anchor="middle" ${MONO} font-size="11" fill="#cfe3d6" ${o}>${t}</text>`;
+function jumper(id, x, y, w, a, b) {
+  return `<g class="jp" id="${id}" role="switch" tabindex="0" aria-label="Jumper: ${a} or ${b}"><rect x="${x}" y="${y}" width="${w}" height="26" rx="6" fill="#111"/>
+   <rect id="${id}cap" x="${x+3}" y="${y+3}" width="${w/2-6}" height="20" rx="4" fill="#f2c94c"/>
+   <text x="${x+w/4}" y="${y+17}" text-anchor="middle" ${MONO} font-size="10" font-weight="500" id="${id}a" fill="#111">${a}</text>
+   <text x="${x+3*w/4}" y="${y+17}" text-anchor="middle" ${MONO} font-size="10" font-weight="500" id="${id}b" fill="#cfe3d6">${b}</text></g>`;
+}
+function buildBoard(){
+  let h = `<defs>
+  <linearGradient id="pcbg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0f6a46"/><stop offset="1" stop-color="#084a31"/></linearGradient>
+  <radialGradient id="ledg"><stop offset="0" stop-color="#fff6e8"/><stop offset=".35" stop-color="#ff5a45"/><stop offset="1" stop-color="#ff3b2a" stop-opacity="0"/></radialGradient>
+  <linearGradient id="chipg" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#2a2f2c"/><stop offset=".5" stop-color="#1a1e1c"/><stop offset="1" stop-color="#111412"/></linearGradient>
+  <filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="3" stdDeviation="3" flood-opacity=".35"/></filter>
+  </defs>
+  <rect x="4" y="4" width="1092" height="632" rx="24" fill="#05301f"/>
+  <rect x="8" y="8" width="1084" height="624" rx="22" fill="url(#pcbg)"/>
+  <g fill="none" stroke="#d9a441" stroke-opacity=".25" stroke-width="2.2" stroke-linejoin="round">`;
+  for(let k=0;k<4;k++){ const y=100+(10+k)*20; h+=`<path d="M222 ${y} H${238+k*6} V${150+k*8} H262"/>`; }
+  for(let k=0;k<8;k++){ const y=100+k*20; h+=`<path d="M222 ${y} H${234} V${422+k*2} H${276}"/>`; }
+  h+=`<path d="M38 ${100+16*20} H24 V300 H20"/><path d="M38 ${100+7*20} H28 V60 H500 V236"/><path d="M38 ${100+8*20} H32 V64 H520 V236"/></g>
+  <g fill="#0a3a26" stroke="#d9a441" stroke-width="2.5">${[[34,34],[1066,34],[34,606],[1066,606]].map(([x,y])=>`<circle cx="${x}" cy="${y}" r="10"/>`).join('')}</g>
+  <text x="60" y="44" ${MONO} font-size="15" font-weight="500" letter-spacing="1" fill="#e8f3ec">PTK40A · PIC18F4550 TRAINING KIT</text>
+  <text x="1040" y="44" text-anchor="end" ${MONO} font-size="12" fill="#a9cbb6">SIMULATED · 20 MHz · 5 V</text>`;
+  // chip and pins
+  h+=`<g filter="url(#sh)"><rect x="70" y="80" width="120" height="420" rx="6" fill="url(#chipg)"/></g><path d="M118 80 a12 12 0 0 0 24 0" fill="#0d100e"/>
+  <text transform="translate(130 300) rotate(-90)" text-anchor="middle" font-family="Barlow Semi Condensed, sans-serif" font-weight="700" font-size="19" fill="#c9d2cd" letter-spacing="2">PIC18F4550</text>
+  <text transform="translate(150 300) rotate(-90)" text-anchor="middle" ${MONO} font-size="10" fill="#7d8a83">MICROCHIP · I/P</text>`;
+  const pinEl=(l,y,side)=>{ const io=/^R[A-E]\d$/.test(l), px=side?190:52, dx=side?222:38, tx=side?182:78;
+    return `<rect x="${px}" y="${y-4}" width="18" height="8" fill="#c9ccc9"/><text x="${tx}" y="${y+3.5}" ${MONO} font-size="10" fill="#aab4ae" text-anchor="${side?'end':'start'}">${l}</text>`+
+      (io?`<circle id="pin-${l}" cx="${dx}" cy="${y}" r="5" fill="#0a3a26" stroke="#7fb9ff" stroke-width="1.6"><title>${l}</title></circle>`:`<circle cx="${dx}" cy="${y}" r="3" fill="#d9a441" opacity=".6"/>`); };
+  LEFT.forEach((l,i)=>h+=pinEl(l,100+i*20,0)); RIGHT.forEach((l,i)=>h+=pinEl(l,100+i*20,1));
+  h+=`<rect x="92" y="512" width="76" height="26" rx="13" fill="#c7cbc8" stroke="#8d938f"/><text x="130" y="529" text-anchor="middle" ${MONO} font-size="10" fill="#3b403d">20.000 MHz</text>`;
+  // PORTD LEDs
+  h+=`<text x="272" y="84" ${MONO} font-size="12" fill="#e8f3ec">LEDs · PORTD</text>`;
+  for(let k=0;k<8;k++){ const x=296+k*48, b=7-k;
+    h+=`<rect x="${x-9}" y="92" width="18" height="8" rx="2" fill="#c8b48a"/><circle cx="${x}" cy="122" r="15" fill="#2a0c0a" stroke="#0b0b0b" stroke-opacity=".4"/>
+    <circle id="led${b}" cx="${x}" cy="122" r="13" fill="#ff3b2a" opacity="0"/><circle id="ledg${b}" cx="${x}" cy="122" r="30" fill="url(#ledg)" opacity="0"/>
+    <circle cx="${x-4}" cy="117" r="3.5" fill="#fff" opacity=".35"/>${lab(x,158,'RD'+b)}`; }
+  // indicator LEDs
+  IND.forEach(([P,i],j)=>{ const x=284+j*28.6, n=P==='ENC'?'ENC':'R'+P+i;
+    h+=`<circle cx="${x}" cy="190" r="6.5" fill="#2a0c0a"/><circle id="ind${j}" cx="${x}" cy="190" r="5.5" fill="${P==='ENC'?'#34d399':'#ff4a3a'}" opacity="0"/><text x="${x}" y="210" text-anchor="middle" ${MONO} font-size="8.5" fill="#a9cbb6">${n}</text>`; });
+  // 7-segment
+  h+=`<rect x="680" y="66" width="200" height="140" rx="10" fill="#141615" filter="url(#sh)"/><rect x="688" y="74" width="184" height="124" rx="6" fill="#1e0807"/>
+  ${digit('dA',710,86)}${digit('dB',792,86)}${lab(780,224,'7-SEG · CD4511 · BCD RD0–RD3')}${lab(780,239,'LE: RE0 left · RE1 right')}`;
+  // buzzer + JP10
+  h+=`<g id="buzr" opacity="0" fill="none" stroke="#ffd36b" stroke-width="2"><circle cx="980" cy="110" r="42"/><circle cx="980" cy="110" r="52" stroke-opacity=".5"/></g>
+  <circle cx="980" cy="110" r="34" fill="#121212" filter="url(#sh)"/><circle cx="980" cy="110" r="25" fill="#1f1f1f" stroke="#333"/><circle cx="980" cy="110" r="5" fill="#000"/>
+  ${lab(980,164,'BUZZER RC2')}<text id="buzf" x="980" y="178" text-anchor="middle" ${MONO} font-size="10" fill="#ffd36b"></text>
+  ${jumper('jp10',926,188,108,'BUZ','PWM')}${lab(980,230,'JP10 · RC2')}`;
+  // LCD
+  h+=`<rect x="276" y="240" width="492" height="118" rx="10" fill="#0d4f34" stroke="#d9a441" stroke-opacity=".5" filter="url(#sh)"/>
+  <rect x="290" y="254" width="464" height="90" rx="6" fill="#111"/><rect id="lcdbg" x="300" y="264" width="444" height="70" rx="3" fill="#93c03e"/>
+  <g id="lcdcells" ${MONO} font-size="22" font-weight="500" fill="#1d2b0c"></g>
+  ${lab(522,376,'LCD 16×2 · data RD0–RD7 · RS RA2 · E RA3 · light RA1')}`;
+  // stepper
+  h+=`<rect x="826" y="262" width="92" height="92" rx="14" fill="#2b2f33" filter="url(#sh)"/><circle cx="872" cy="308" r="36" fill="#3b4046" stroke="#56606a"/>
+  ${[...Array(12)].map((_,i)=>{ const a=i*30*Math.PI/180; return `<path d="M${872+30*Math.sin(a)} ${308-30*Math.cos(a)}L${872+35*Math.sin(a)} ${308-35*Math.cos(a)}" stroke="#9aa5b1" stroke-width="1.4"/>`; }).join('')}
+  <g id="rotor"><path d="M872 308V280" stroke="#f2c94c" stroke-width="5" stroke-linecap="round"/><circle cx="872" cy="308" r="7" fill="#c9ccc9"/></g>
+  ${lab(872,378,'STEPPER RB4–7')}<text id="stepA" x="872" y="394" text-anchor="middle" ${MONO} font-size="10.5" fill="#d8b4fe"></text>`;
+  // DC motor + slotted disc + IR sensor
+  let spokes=''; for(let k=0;k<8;k++){ const a0=k*45, a1=a0+22.5, p=a=>[1004+44*Math.sin(a*Math.PI/180), 304-44*Math.cos(a*Math.PI/180)], q=a=>[1004+14*Math.sin(a*Math.PI/180), 304-14*Math.cos(a*Math.PI/180)];
+    const [x0,y0]=p(a0),[x1,y1]=p(a1),[u0,v0]=q(a0),[u1,v1]=q(a1); spokes+=`<path d="M${u0} ${v0}L${x0} ${y0}A44 44 0 0 1 ${x1} ${y1}L${u1} ${v1}Z" fill="#2c2a26"/>`; }
+  h+=`<g id="discHit" class="knob" role="slider" tabindex="0" aria-label="Encoder disc: drag to turn"><circle cx="1004" cy="304" r="50" fill="transparent"/>
+  <g id="disc"><circle cx="1004" cy="304" r="46" fill="#e9e4d6" stroke="#bfb7a3"/>${spokes}<circle cx="1004" cy="304" r="12" fill="#c9ccc9" stroke="#888"/></g></g>
+  <rect x="992" y="248" width="24" height="18" rx="3" fill="#1f2937" stroke="#94a3b8"/><circle id="irDot" cx="1004" cy="257" r="3.5" fill="#34d399"/>
+  ${lab(1004,378,'DC MOTOR · ENC')}<text id="dcA" x="1004" y="394" text-anchor="middle" ${MONO} font-size="10.5" fill="#fcd34d"></text>`;
+  h+=`${jumper('mjp',868,434,144,'STEPPER','DC')}${lab(940,478,'JP20 / JP21 · L293D')}<text id="enTxt" x="940" y="424" text-anchor="middle" ${MONO} font-size="10" fill="#cbd5e1"></text>`;
+  // buttons
+  for(let k=0;k<3;k++){ const x=322+k*76;
+    h+=`<g class="btnsw" id="sw${k}" role="button" tabindex="0" aria-label="Push button SW${k+1} on RB${k}">
+     <rect x="${x-28}" y="404" width="56" height="56" rx="6" fill="#26292a" filter="url(#sh)"/>
+     <g id="swc${k}"><circle cx="${x}" cy="432" r="19" fill="#0e0f10"/><circle cx="${x}" cy="430" r="17" fill="#e0372a"/><circle cx="${x-5}" cy="424" r="5" fill="#fff" opacity=".25"/></g>
+     <text x="${x}" y="482" text-anchor="middle" ${MONO} font-size="12" font-weight="500" fill="#e8f3ec">SW${k+1}</text>${lab(x,498,'RB'+k,'fill="#a9cbb6"')}</g>`; }
+  // keypad
+  h+=`<rect x="526" y="396" width="200" height="190" rx="10" fill="#1b1d1e" filter="url(#sh)"/>`;
+  KEYS.forEach((t,i)=>{ const r=i>>2, c=i&3, x=536+c*46, y=404+r*44;
+    h+=`<g class="kp" id="kp${i}" role="button" tabindex="0" aria-label="Keypad ${t}"><rect id="kpr${i}" x="${x}" y="${y}" width="40" height="38" rx="7" fill="#3a3d40" stroke="#55595e"/><text x="${x+20}" y="${y+25}" text-anchor="middle" font-family="Barlow Semi Condensed, sans-serif" font-weight="700" font-size="18" fill="#f1f5f9">${t}</text></g>`; });
+  h+=`${lab(626,602,'KEYPAD · RD4–7 / RB0–3')}`;
+  // analog: pot, LM35, AN0 jumper
+  h+=`<g class="knob" id="potHit" role="slider" tabindex="0" aria-label="Potentiometer on AN0" aria-valuemin="0" aria-valuemax="1023"><circle cx="796" cy="506" r="32" fill="transparent"/><circle cx="796" cy="506" r="28" fill="#1d4ed8" filter="url(#sh)"/><circle cx="796" cy="506" r="19" fill="#e7e7e2"/><g id="potk"><rect x="793" y="489" width="6" height="17" rx="2" fill="#333"/></g></g>
+  ${lab(796,552,'POT')}<text id="potval" x="796" y="566" text-anchor="middle" ${MONO} font-size="10.5" fill="#9cc2ff"></text>
+  <g class="knob" id="tempHit" role="slider" tabindex="0" aria-label="LM35 temperature" aria-valuemin="0" aria-valuemax="100"><rect x="852" y="478" width="44" height="58" fill="transparent"/><path d="M862 500a12 12 0 0 1 24 0v14h-24z" fill="#16181a" filter="url(#sh)"/><path d="M866 514v16M874 514v16M882 514v16" stroke="#c9ccc9" stroke-width="2"/><circle id="tglow" cx="874" cy="498" r="16" fill="#f97316" opacity=".15"/></g>
+  ${lab(874,552,'LM35')}<text id="tval" x="874" y="566" text-anchor="middle" ${MONO} font-size="10.5" fill="#fdba74"></text>
+  ${jumper('anjp',764,576,120,'POT','LM35')}${lab(824,616,'AN0 SELECT')}`;
+  // UART
+  h+=`<g ${MONO} font-size="10" fill="#cfe3d6"><rect x="244" y="590" width="52" height="16" rx="2" fill="#111"/><circle cx="256" cy="598" r="3" fill="#d9a441"/><circle cx="270" cy="598" r="3" fill="#d9a441"/><circle cx="284" cy="598" r="3" fill="#d9a441"/><text x="304" y="602">UART RC6 / RC7</text></g>
+  <g id="hls" pointer-events="none">${Object.entries(PARTS).map(([k,p])=>`<rect class="hl" id="hl-${k}" x="${p.box[0]}" y="${p.box[1]}" width="${p.box[2]}" height="${p.box[3]}" rx="12" fill="${p.c}" fill-opacity=".1" stroke="${p.c}" stroke-width="3" stroke-dasharray="7 5" opacity="0"/>`).join('')}</g>`;
+  $('board').innerHTML = h;
+  let l='';
+  for(let r=0;r<2;r++) for(let c=0;c<16;c++){ const x=304+c*27.6, y=270+r*32; l+=`<rect id="lb${r}_${c}" x="${x}" y="${y}" width="24" height="28" rx="1" fill="#a8cf4c"/><text id="lc${r}_${c}" x="${x+12}" y="${y+22}" text-anchor="middle"></text>`; }
+  $('lcdcells').innerHTML = l;
+}
+buildBoard();
+
+const pinEls = {}; [...LEFT,...RIGHT].filter(l=>/^R[A-E]\d$/.test(l)).forEach(l=>pinEls[l]=$('pin-'+l));
+const ledEls = [...Array(8)].map((_,b)=>[$('led'+b),$('ledg'+b)]);
+const segEls = ['dA','dB'].map(d=>[...Array(8)].map((_,i)=>$(d+'s'+i)));
+const indEls = IND.map((_,j)=>$('ind'+j)), kpEls = KEYS.map((_,i)=>$('kpr'+i));
+const lcdC = [], lcdB = [];
+for(let r=0;r<2;r++) for(let c=0;c<16;c++){ lcdC.push($(`lc${r}_${c}`)); lcdB.push($(`lb${r}_${c}`)); }
+
+/* ---------- board inputs ---------- */
+function bindHold(el, on, off){
+  el.addEventListener('pointerdown',e=>{ e.preventDefault(); e.stopPropagation(); el.setPointerCapture && e.pointerId!=null && el.setPointerCapture(e.pointerId); on(); });
+  el.addEventListener('pointerup',off); el.addEventListener('pointercancel',off); el.addEventListener('lostpointercapture',off);
+  el.addEventListener('keydown',e=>{ if(e.key===' '||e.key==='Enter'){ e.preventDefault(); on(); } });
+  el.addEventListener('keyup',e=>{ if(e.key===' '||e.key==='Enter') off(); });
+}
+for(let k=0;k<3;k++) bindHold($('sw'+k), ()=>M.press(k,1), ()=>M.press(k,0));
+KEYS.forEach((_,i)=>bindHold($('kp'+i), ()=>M.key(i,true), ()=>M.key(i,false)));
+const typing = e => e.target.tagName==='TEXTAREA' || (e.target.tagName==='INPUT' && !/^(checkbox|range|radio|button)$/.test(e.target.type));
+document.addEventListener('keydown',e=>{ if(typing(e)||e.repeat||e.ctrlKey||e.metaKey||e.altKey) return; const k='123'.indexOf(e.key); if(k>=0) M.press(k,1);
+  else if(e.key==='+'||e.key==='=') zoom(1/1.25); else if(e.key==='-') zoom(1.25); else if(e.key==='0') resetView(); });
+document.addEventListener('keyup',e=>{ const k='123'.indexOf(e.key); if(k>=0) M.press(k,0); });
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+function setAnalog(which, v){ if(which==='temp') M.temp=Math.round(clamp(v,0,100)); else M.pot=Math.round(clamp(v,0,1023)); const s=$(which+'Range'); if(s) s.value=M[which]; drawAnalog(); }
+function drawAnalog(){
+  $('potk').setAttribute('transform',`rotate(${-135+270*M.pot/1023} 796 506)`); $('tglow').setAttribute('opacity',(0.1+0.7*M.temp/100).toFixed(2));
+  $('potval').textContent=`${(M.pot*5/1023).toFixed(2)} V`; $('tval').textContent=`${M.temp} °C`;
+  $('potHit').setAttribute('aria-valuenow',M.pot); $('tempHit').setAttribute('aria-valuenow',M.temp);
+  const pv=$('potRangeV'); if(pv) pv.textContent=`${(M.pot*5/1023).toFixed(2)} V · ${M.pot}`; const tv=$('tempRangeV'); if(tv) tv.textContent=`${M.temp} °C · ${(M.temp*10)} mV`;
+}
+for(const [id,which,scale] of [['potHit','pot',5],['tempHit','temp',0.5]]){
+  const el=$(id); let sy=0, sv=0, drag=false;
+  el.addEventListener('pointerdown',e=>{ e.preventDefault(); e.stopPropagation(); drag=true; sy=e.clientY; sv=M[which]; el.setPointerCapture(e.pointerId); });
+  el.addEventListener('pointermove',e=>{ if(drag) setAnalog(which, sv+(sy-e.clientY)*scale); });
+  const end=()=>drag=false; el.addEventListener('pointerup',end); el.addEventListener('pointercancel',end);
+  el.addEventListener('wheel',e=>{ e.preventDefault(); e.stopPropagation(); setAnalog(which, M[which]-Math.sign(e.deltaY)*(which==='pot'?24:1)); },{passive:false});
+  el.addEventListener('keydown',e=>{ const d={ArrowUp:1,ArrowRight:1,ArrowDown:-1,ArrowLeft:-1,PageUp:6,PageDown:-6}[e.key]; if(d){ e.preventDefault(); setAnalog(which,M[which]+d*(which==='pot'?16:1)); } });
+}
+{ // encoder disc: drag to turn
+  const el=$('discHit'); let last=null;
+  const ang=e=>{ const p=new DOMPoint(e.clientX,e.clientY).matrixTransform($('board').getScreenCTM().inverse()); return Math.atan2(p.x-1004, -(p.y-304))*180/Math.PI; };
+  el.addEventListener('pointerdown',e=>{ e.preventDefault(); e.stopPropagation(); last=ang(e); el.setPointerCapture(e.pointerId); });
+  el.addEventListener('pointermove',e=>{ if(last==null) return; const a=ang(e); let d=a-last; d=((d+540)%360)-180; last=a; for(let s=Math.sign(d)*Math.min(Math.abs(d),5); Math.abs(d)>0.01; s=Math.sign(d)*Math.min(Math.abs(d),5)){ M.turnDisc(s); d-=s; } });
+  const end=()=>last=null; el.addEventListener('pointerup',end); el.addEventListener('pointercancel',end);
+  el.addEventListener('keydown',e=>{ const d={ArrowRight:11.25,ArrowUp:11.25,ArrowLeft:-11.25,ArrowDown:-11.25}[e.key]; if(d){ e.preventDefault(); M.turnDisc(d); } });
+}
+function setJumper(which, v){ if(which==='jp10') M.jp10=v; else if(which==='mjp') M.motorSel=v; else M.anSel=v; drawJumpers(); const s=document.querySelector(`[data-jp="${which}"][data-v="${v}"]`); if(s) s.parentNode.querySelectorAll('button').forEach(b=>b.setAttribute('aria-checked', b.dataset.v===v?'true':'false')); }
+const JPV = { jp10:['buzzer','pwm'], mjp:['stepper','dc'], anjp:['pot','lm35'] };
+const jpCur = w => w==='jp10'?M.jp10 : w==='mjp'?M.motorSel : M.anSel;
+function drawJumpers(){
+  for(const w in JPV){ const right = jpCur(w)===JPV[w][1], cap=$(w+'cap'), base=+$(w).querySelector('rect').getAttribute('x'), wd=+$(w).querySelector('rect').getAttribute('width');
+    cap.setAttribute('x', base+3+(right?wd/2:0)); $(w+'a').setAttribute('fill', right?'#cfe3d6':'#111'); $(w+'b').setAttribute('fill', right?'#111':'#cfe3d6'); $(w).setAttribute('aria-checked', right?'true':'false'); }
+}
+for(const w in JPV){ const el=$(w); const tog=()=>setJumper(w, JPV[w][jpCur(w)===JPV[w][0]?1:0]);
+  el.addEventListener('pointerdown',e=>e.stopPropagation()); el.addEventListener('click',tog); el.addEventListener('keydown',e=>{ if(e.key===' '||e.key==='Enter'){ e.preventDefault(); tog(); } }); }
+drawAnalog(); drawJumpers();
+
+/* ---------- view: zoom and pan ---------- */
+const board=$('board'), stage=$('stage');
+const vb={x:0,y:0,w:BW,h:BH};
+function applyVB(){ vb.w=clamp(vb.w,280,BW); vb.h=vb.w*BH/BW; vb.x=clamp(vb.x,0,BW-vb.w); vb.y=clamp(vb.y,0,BH-vb.h);
+  board.setAttribute('viewBox',`${vb.x.toFixed(1)} ${vb.y.toFixed(1)} ${vb.w.toFixed(1)} ${vb.h.toFixed(1)}`); board.classList.toggle('zoomed',vb.w<BW-1); layout(); }
+function zoom(f, cx, cy){ if(cx==null){ cx=vb.x+vb.w/2; cy=vb.y+vb.h/2; } const nw=clamp(vb.w*f,280,BW), k=nw/vb.w; vb.x=cx-(cx-vb.x)*k; vb.y=cy-(cy-vb.y)*k; vb.w=nw; applyVB(); }
+function resetView(){ vb.x=0; vb.y=0; vb.w=BW; applyVB(); }
+function toBoard(e){ const m=board.getScreenCTM(); return new DOMPoint(e.clientX,e.clientY).matrixTransform(m.inverse()); }
+let pan=null;
+board.addEventListener('pointerdown',e=>{ if(vb.w>=BW-1) return; pan={x:e.clientX,y:e.clientY,vx:vb.x,vy:vb.y,s:board.getScreenCTM().a}; board.setPointerCapture(e.pointerId); board.classList.add('panning'); });
+board.addEventListener('pointermove',e=>{ if(!pan) return; vb.x=pan.vx-(e.clientX-pan.x)/pan.s; vb.y=pan.vy-(e.clientY-pan.y)/pan.s; applyVB(); });
+const endPan=()=>{ pan=null; board.classList.remove('panning'); }; board.addEventListener('pointerup',endPan); board.addEventListener('pointercancel',endPan);
+stage.addEventListener('wheel',e=>{ const compact=getComputedStyle($('app')).display==='flex'; if(compact&&!e.ctrlKey) return; e.preventDefault(); const p=toBoard(e); zoom(e.deltaY>0?1.15:1/1.15,p.x,p.y); },{passive:false});
+$('viewbar').innerHTML=`<button data-v="in" title="Zoom in (+)" aria-label="Zoom in">${icon('plus')}</button><button data-v="out" title="Zoom out (−)" aria-label="Zoom out">${icon('minus')}</button><button data-v="reset" title="Reset view (0)" aria-label="Reset view">${icon('target')}</button><hr><button data-v="sch" title="Show the schematic" aria-label="Show the schematic">${icon('wave')}</button>`;
+$('viewbar').addEventListener('click',e=>{ const b=e.target.closest('button'); if(!b) return; const v=b.dataset.v;
+  if(v==='in') zoom(1/1.25); else if(v==='out') zoom(1.25); else if(v==='reset') resetView(); else if(v==='sch'){ setTab('schematic'); if(compact()) $('infoBody').scrollIntoView({behavior:'smooth',block:'start'}); } });
+const compact=()=>getComputedStyle($('app')).display==='flex';
+/* ---------- callouts and leaders ---------- */
+let hlOn=null, hlT=0;
+function highlight(k, on){ for(const p in PARTS) $('hl-'+p).setAttribute('opacity', p===k&&on?'1':'0'); document.querySelectorAll('.callout').forEach(c=>c.classList.toggle('on', on&&c.dataset.k===k)); }
+function renderCallouts(){
+  const lp=isLab()?curLab().callouts:LP[cur];
+  $('callouts').innerHTML=Object.keys(lp).map(k=>{ const p=PARTS[k]; return `<button class="callout" data-k="${k}" style="--c:${p.c}">${icon(p.ic)}<span><span class="ct">${p.t}<small>${p.pins}</small></span><span class="cd">${lp[k]||p.d}</span></span></button>`; }).join('');
+  $('callouts').querySelectorAll('.callout').forEach(c=>{ const k=c.dataset.k;
+    c.addEventListener('mouseenter',()=>highlight(k,true)); c.addEventListener('mouseleave',()=>{ if(hlOn!==k) highlight(k,false); });
+    c.addEventListener('focus',()=>highlight(k,true)); c.addEventListener('blur',()=>{ if(hlOn!==k) highlight(k,false); });
+    c.addEventListener('click',()=>{ hlOn=k; highlight(k,true); clearTimeout(hlT); hlT=setTimeout(()=>{ hlOn=null; highlight(k,false); },2200); });
+  });
+  layout();
+}
+function layout(){
+  const st=stage.getBoundingClientRect(); const W=st.width, H=st.height; if(!W) return;
+  const tag = W<720 || H<440; stage.classList.toggle('tagmode',tag);
+  const m=board.getScreenCTM(); if(!m) return;
+  const bw=$('boardWrap').getBoundingClientRect();
+  const els=[...$('callouts').children];
+  const pts=els.map(el=>{ const k=el.dataset.k, a=PARTS[k].a, p=new DOMPoint(a[0],a[1]).matrixTransform(m);
+    return {el,k,x:p.x-st.left,y:p.y-st.top,vis:p.x>=bw.left-2&&p.x<=bw.right+2&&p.y>=bw.top-2&&p.y<=bw.bottom+2&&a[0]>=vb.x&&a[0]<=vb.x+vb.w&&a[1]>=vb.y&&a[1]<=vb.y+vb.h,top:a[1]<330}; });
+  let svg='';
+  if(tag){
+    for(const p of pts){ p.el.style.width=''; p.el.style.bottom='auto'; p.el.style.display=p.vis?'':'none';
+      const w=p.el.offsetWidth; let x=p.x+9, y=p.y-13; if(x+w>W-6) x=p.x-9-w; p.el.style.left=clamp(x,6,W-w-6)+'px'; p.el.style.top=clamp(y,6,H-34)+'px'; }
+  } else {
+    for(const row of [pts.filter(p=>p.top), pts.filter(p=>!p.top)]){
+      if(!row.length) continue; row.sort((a,b)=>a.x-b.x);
+      const n=row.length, gap=12, cw=Math.min(262,(W-32-(n-1)*gap)/n);
+      const xs=row.map(p=>p.x-cw/2);
+      for(let i=0;i<n;i++) xs[i]=Math.max(xs[i], i? xs[i-1]+cw+gap : 16);
+      for(let i=n-1;i>=0;i--) xs[i]=Math.min(xs[i], i<n-1? xs[i+1]-cw-gap : W-16-cw);
+      row.forEach((p,i)=>{ const s=p.el.style; s.display=''; s.width=cw+'px'; s.left=xs[i]+'px'; if(p.top){ s.top='14px'; s.bottom='auto'; } else { s.top='auto'; s.bottom='14px'; } });
+    }
+    for(const p of pts){ p.el.classList.toggle('off',!p.vis); }
+  }
+  for(const p of pts){ if(!p.vis) continue; const c=PARTS[p.k].c;
+    if(!tag){ const r=p.el.getBoundingClientRect(); const ex=clamp(p.x, r.left-st.left+22, r.right-st.left-22), ey=p.top? r.bottom-st.top : r.top-st.top;
+      svg+=`<path d="M${ex} ${ey} L${p.x} ${p.y}" style="stroke:${c}"/><circle cx="${ex}" cy="${ey}" r="3.4" fill="${c}"/>`; }
+    svg+=`<circle class="ring" cx="${p.x}" cy="${p.y}" r="9" fill="${c}"/><circle class="anchor" cx="${p.x}" cy="${p.y}" r="5.5" fill="${c}"/>`; }
+  $('leaders').innerHTML=svg;
+}
+new ResizeObserver(()=>layout()).observe(stage);
+/* ---------- audio ---------- */
+let ac=null, osc=null, gain=null;
+function audio(){ if(ac||!soundOn) return; try{ ac=new (window.AudioContext||window.webkitAudioContext)(); osc=ac.createOscillator(); gain=ac.createGain(); osc.type='square'; gain.gain.value=0; osc.connect(gain).connect(ac.destination); osc.start(); }catch(e){ ac=null; } }
+document.addEventListener('pointerdown',audio,{passive:true});
+
+/* ---------- render loop ---------- */
+let regT=0;
+const LCDMAP = c => c>=32&&c<127 ? String.fromCharCode(c) : c===0xDF ? '°' : c===0xFF ? '█' : ' ';
+function frame(t){
+  const s = M.sample();
+  for(let b=0;b<8;b++){ const v=Math.min(1,s.led[b]*1.15); ledEls[b][0].setAttribute('opacity',v.toFixed(2)); ledEls[b][1].setAttribute('opacity',(v*.9).toFixed(2)); }
+  for(let d=0;d<2;d++) for(let i=0;i<8;i++) segEls[d][i].setAttribute('opacity',s.seg[d][i]);
+  const L = M.lcd, lit = M.pin('A',1).out && M.pin('A',1).lvl;
+  $('lcdbg').setAttribute('fill', lit ? '#b9dc5a' : '#86a83a');
+  for(let r=0;r<2;r++) for(let c=0;c<16;c++){
+    const i=r*16+c, a=(r?0x40:0)+((c+L.shift)%40+40)%40;
+    let ch=' ', blk=false;
+    if(!L.inited) blk = r===0; else if(L.on){ ch=LCDMAP(L.dd[a]); if(L.cursor && a===L.addr && (t%1000<600)) ch = ch===' '?'_':ch; if(L.blink && a===L.addr && (t%1000<500)) blk=true; }
+    if(lcdC[i].textContent!==ch) lcdC[i].textContent=ch;
+    lcdB[i].setAttribute('fill', blk?'#2d3a12': lit?'#a8cf4c':'#7e9d36');
+  }
+  for(const l in pinEls){ const p=M.pin(l[1], +l[2]); const el=pinEls[l];
+    el.setAttribute('fill', p.out ? (p.lvl?'#ff4a3a':'#151a17') : '#0a3a26'); el.setAttribute('stroke', p.out ? (p.lvl?'#ffb3a8':'#55615a') : (p.lvl?'#7fb9ff':'#3d6d99')); }
+  IND.forEach(([P,i],j)=>{ let v; if(P==='ENC') v=M.motor.enc; else if(P==='C'&&i===2) v=M.rc2(); else { const p=M.pin(P,i); v=p.out&&p.lvl?1:0; } indEls[j].setAttribute('opacity',(+v).toFixed(2)); });
+  for(let k=0;k<3;k++) $('swc'+k).setAttribute('transform', M.btn[k]?'translate(0 3)':'');
+  KEYS.forEach((_,i)=>kpEls[i].setAttribute('fill', M.keys.has(i)?'#0e7490':'#3a3d40'));
+  const bz=M.buzzer(); $('buzr').setAttribute('opacity', bz.on? (0.5+0.5*Math.sin(t/40)).toFixed(2):'0'); $('buzf').textContent = bz.on? 'BEEP' : (M.jp10==='pwm'?'(JP10 on PWM)':'');
+  if(ac){ const want = bz.on && soundOn; if(want) osc.frequency.setTargetAtTime(2400, ac.currentTime, .005); gain.gain.setTargetAtTime(want?0.035:0, ac.currentTime, .01); }
+  const mo=M.motor; $('rotor').setAttribute('transform',`rotate(${mo.angle.toFixed(2)} 872 308)`); $('stepA').textContent=`${mo.angle.toFixed(1)}° · ${mo.steps} steps`;
+  $('disc').setAttribute('transform',`rotate(${(mo.dcAngle%360).toFixed(2)} 1004 304)`); $('irDot').setAttribute('fill', mo.enc?'#34d399':'#1f2937');
+  $('dcA').textContent = `${Math.round(Math.abs(mo.dcSpeed)/6)} rpm ${mo.dcSpeed>3?'CW':mo.dcSpeed<-3?'CCW':''}`;
+  const pd=M.pwmDuty(), en=M.enLevel(); $('enTxt').textContent = M.jp10==='pwm' ? `EN ${pd!=null?`PWM ${Math.round(pd*100)}%`:(en?'high':'low')}` : 'EN not connected';
+  if(running && !paused) $('stxt').textContent = `Running · ${(M.vt/1e6).toFixed(1)} s simulated`;
+  if(running && paused) $('stxt').textContent = `Paused at line ${curLine||'?'} · ${(M.vt/1e6).toFixed(4)} s simulated`;
+  if(lang==='asm' && running && !paused && ((++regT)%8===0)) showRegs();
+  const b=M.baud(); $('baud').textContent = b? `${b} baud` : 'UART off';
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* ---------- clock ---------- */
+function tickClock(){ const d=new Date(); $('cDate').textContent=d.toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}).toUpperCase(); $('cTime').textContent=d.toLocaleTimeString('en-GB'); }
+tickClock(); setInterval(tickClock,1000);
+
+/* ---------- editor ---------- */
+const src=$('src'), hl=$('hl'), gut=$('gut');
+const esc = s => s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const RX = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(^[ \t]*#[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|\b(0[xX][0-9a-fA-F]+|0[bB][01]+|\d+(?:\.\d+)?[uUlLfF]*)\b|\b(if|else|while|for|do|switch|case|default|break|continue|return|sizeof)\b|\b(void|char|int|short|long|unsigned|signed|float|double|const|volatile|static|bit|__interrupt|interrupt)\b|\b((?:PORT|LAT|TRIS)[A-E](?:bits)?|[A-Z][A-Z0-9_]{2,}(?:bits)?)\b/gm;
+const AMN='addwf|addwfc|andwf|clrf|comf|cpfseq|cpfsgt|cpfslt|decf|decfsz|dcfsnz|incf|incfsz|infsnz|iorwf|movf|movff|movwf|mulwf|negf|rlcf|rlncf|rrcf|rrncf|setf|subfwb|subwf|subwfb|swapf|tstfsz|xorwf|bcf|bsf|btfsc|btfss|btg|bc|bn|bnc|bnn|bnov|bnz|bov|bra|bz|call|clrwdt|daw|goto|nop|pop|push|rcall|reset|retfie|retlw|return|sleep|addlw|andlw|iorlw|lfsr|movlb|movlw|mullw|sublw|xorlw|tblrd|tblwt|banksel';
+const ADIR='PROCESSOR|CONFIG|PSECT|END|DS|DB|DW|ALIGN|ORG|EQU|SET|GLOBAL|low|high|highword';
+const both=s=>s+'|'+s.toUpperCase();
+const RXA = new RegExp(`(;[^\\n]*)|('(?:\\\\.|[^'\\n])*'|"[^"\\n]*")|(^[ \\t]*#[^\\n]*)|(^[A-Za-z_?][\\w?]*:)|\\b(0[xX][0-9a-fA-F]+|[0-9][0-9a-fA-F]*[hH]|[01]+[bB]|\\d+)\\b|\\b(${both(ADIR)})\\b|\\b(${both(AMN)})\\b|\\b([A-Z][A-Z0-9_]{2,})\\b`,'gm');
+let curLine=0;
+function highlightCode(){
+  const t=src.value; let out='', last=0, m; const R=lang==='asm'?RXA:RX; R.lastIndex=0;
+  while((m=R.exec(t))){ out+=esc(t.slice(last,m.index)); const k = lang==='asm' ? (m[1]?5 : m[2]?4 : m[3]?6 : m[4]?2 : m[5]?3 : m[6]?6 : m[7]?1 : 7) : (m[1]?5 : m[2]?6 : m[3]?4 : m[4]?3 : m[5]?1 : m[6]?2 : 7); out+=`<span class="k${k}">${esc(m[0])}</span>`; last=R.lastIndex; }
+  hl.innerHTML = out + esc(t.slice(last)) + '\n';
+  const n=t.split('\n').length; let g=''; for(let i=1;i<=n;i++) g+= i===errLine?`<div class="e">${i}</div>`: i===curLine?`<div class="cur">${i}</div>`:`<div>${i}</div>`; gut.innerHTML=g;
+  syncScroll();
+}
+function syncScroll(){ hl.scrollTop=src.scrollTop; hl.scrollLeft=src.scrollLeft; gut.scrollTop=src.scrollTop; }
+let saveT=0;
+src.addEventListener('input',()=>{ errLine=0; highlightCode(); clearTimeout(saveT); saveT=setTimeout(()=>store.set(ckey(), src.value),400); });
+src.addEventListener('scroll',syncScroll);
+src.addEventListener('keydown',e=>{
+  if(e.key==='Tab'&&!e.shiftKey){ e.preventDefault(); if(!document.execCommand('insertText',false,'    ')){ const s=src.selectionStart; src.setRangeText('    ',s,src.selectionEnd,'end'); highlightCode(); } }
+  if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){ e.preventDefault(); run(); }
+  else if(e.key==='Enter'&&!e.shiftKey&&!e.altKey){ const s=src.selectionStart, line=src.value.slice(0,s).split('\n').pop(); let ind=(line.match(/^\s*/)||[''])[0]; if(/\{\s*$/.test(line)) ind+='    '; if(ind){ e.preventDefault(); document.execCommand('insertText',false,'\n'+ind); } }
+});
+function gotoLine(n){ const lines=src.value.split('\n'); let p=0; for(let i=0;i<n-1&&i<lines.length;i++) p+=lines[i].length+1; src.focus(); src.setSelectionRange(p, p+(lines[n-1]||'').length); const lh=parseFloat(getComputedStyle(src).lineHeight)||21; src.scrollTop=Math.max(0,(n-4)*lh); syncScroll(); }
+
+/* ---------- serial monitor (TX from the PIC, typing goes to RX) ---------- */
+const ser=$('ser'), serBox=$('serBox'); let segs=[], serT=0;
+function serOpen(on){ serBox.classList.toggle('open',on); $('serTog').setAttribute('aria-expanded',on?'true':'false'); }
+function serRender(){ serT=0; const atEnd = ser.scrollTop+ser.clientHeight >= ser.scrollHeight-8; ser.innerHTML=segs.map(s=>s.e?`<i>${esc(s.t)}</i>`:esc(s.t)).join(''); if(atEnd) ser.scrollTop=ser.scrollHeight; }
+function serPush(t, e){ if(!t) return; const last=segs[segs.length-1]; if(last && last.e===e) last.t+=t; else segs.push({t,e});
+  let n=segs.reduce((a,s)=>a+s.t.length,0); while(n>12000 && segs.length){ const d=Math.min(segs[0].t.length, n-10000); segs[0].t=segs[0].t.slice(d); n-=d; if(!segs[0].t) segs.shift(); }
+  if(!serBox.classList.contains('open')) serOpen(true); if(!serT) serT=requestAnimationFrame(serRender); }
+function serClear(){ segs=[]; ser.innerHTML=''; lastCR=false; }
+let lastCR=false;
+M.onSerial = s => { serBox.classList.add('live'); let o=''; for(const ch of s){ if(ch==='\n'&&lastCR){ lastCR=false; continue; } lastCR = ch==='\r'; o += lastCR ? '\n' : ch; } serPush(o, false); };
+M.onWarn = w => { const li=document.createElement('li'); li.textContent='Hint: '+w; $('hints').appendChild(li); };
+$('clrBtn').innerHTML=icon('trash'); $('serTog').innerHTML=icon('down','chev');
+$('clrBtn').onclick=serClear;
+$('serTog').onclick=()=>serOpen(!serBox.classList.contains('open'));
+{ const inp=$('serIn');
+  const send=t=>{ if(!running){ $('serNote').textContent='Run a program first: characters go to its RX pin.'; return; } $('serNote').textContent=''; M.rxPush(t); serPush(t.replace(/\r/g,'\n'), true); };
+  inp.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); send('\r'); } });
+  inp.addEventListener('input',()=>{ const v=inp.value; if(v){ send(v); inp.value=''; } });
+}
+
+/* ---------- run / stop ---------- */
+$('codeMax').innerHTML=icon('expand'); $('copyBtn').innerHTML=icon('copy'); $('resetBtn').innerHTML=icon('undo'); $('stopBtn').innerHTML=icon('stop');
+function setStatus(cls, html){ $('status').className='cstat '+(cls||''); $('stxt').innerHTML=html; }
+function setRunning(on){ running=on; if(!on){ $('stepBtn').hidden=true; } $('runBtn').innerHTML=icon(on?'restart':'play'); $('runBtn').setAttribute('aria-label',on?'Restart program':'Run program'); $('stopBtn').hidden=!on; serBox.classList.toggle('live',on&&!!ser.textContent); if(on) setStatus('on','Running'); }
+let runId=0;
+async function run(){
+  audio(); const id=++runId; errLine=0; $('hints').innerHTML=''; serClear(); highlightCode();
+  setRunning(true);
+  try{
+    const r = await (lang==='asm' ? M.runAsm(src.value) : M.run(src.value));
+    if(id!==runId) return;
+    setRunning(false);
+    if(r.done) setStatus('', 'main() returned. A real PIC would restart, so programs end in <code>while(1)</code>.');
+    else setStatus('', `Stopped after ${(M.vt/1e6).toFixed(1)} s simulated`);
+    showRegs(); setPaused(false);
+  }catch(e){
+    if(id!==runId) return;
+    setRunning(false); setPaused(false); errLine=e.line||0; highlightCode();
+    const where = e.line? `<button id="eln">Line ${e.line}</button>: ` : '';
+    setStatus('err', `${e.kind==='runtime'?'Runtime error. ':''}${where}${esc(e.message)}`);
+    const b=$('eln'); if(b) b.onclick=()=>gotoLine(e.line);
+  }
+}
+$('runBtn').onclick=run;
+$('stopBtn').onclick=()=>M.stop();
+$('resetBtn').onclick=()=>{ src.value=startCode(); store.set(ckey(), src.value); errLine=0; highlightCode(); };
+/* language switch, registers, pause / step */
+function setLang(l){ prefLang=l; store.set('picl-lang',l); applyLang(); renderInfo(); }
+document.querySelectorAll('#langSeg button').forEach(b=>b.onclick=async()=>{ if(b.dataset.lang===lang) return; setLang(b.dataset.lang); await loadCode(!compact()); });
+let paused=false;
+function setPaused(p){ paused=p; M.asmPause && M.asmPause(p); $('pauseBtn').textContent = p ? 'Resume' : 'Pause'; $('stepBtn').hidden = !(p && lang==='asm'); if(!p){ curLine=0; highlightCode(); } }
+$('pauseBtn').onclick=()=>{ if(!running) return; setPaused(!paused); if(paused) setTimeout(()=>{ showRegs(true); },60); };
+$('stepBtn').onclick=()=>{ if(!running||!paused) return; M.asmStep(); setTimeout(()=>showRegs(true),80); };
+function showRegs(follow){
+  if(lang!=='asm'){ return; } const v=M.asmView&&M.asmView(); const R=$('regs');
+  if(!v){ R.innerHTML='<span>Run the program to see W, STATUS and your variables.</span>'; return; }
+  const fl=['C','DC','Z','OV','N'].map((n,i)=>`<i class="${v.S>>i&1?'on':''}">${n}</i>`).join(' ');
+  const h2=x=>'0x'+x.toString(16).toUpperCase().padStart(2,'0');
+  R.innerHTML=`<span><b>W</b>${h2(v.W)}</span><span><b>STATUS</b>${fl}</span><span><b>BSR</b>${v.BSR}</span><span><b>PC</b>0x${v.pc.toString(16).toUpperCase().padStart(4,'0')}</span><span><b>stack</b>${v.sp}</span>`+v.vars.map(x=>`<span class="v"><b>${esc(x.name)}</b>${h2(x.val)} · ${x.val}</span>`).join('');
+  if(follow && paused){ curLine=v.next; highlightCode(); const lh=parseFloat(getComputedStyle(src).lineHeight)||21; const top=(curLine-1)*lh; if(top<src.scrollTop||top>src.scrollTop+src.clientHeight-lh*2){ src.scrollTop=Math.max(0,top-lh*4); syncScroll(); } }
+}
+async function loadCode(auto){ runId++; await M.stop(); M.clear(); setRunning(false); setPaused(false); setStatus('', auto ? 'Ready' : 'Ready · press Run to try the program'); $('hints').innerHTML=''; serClear();
+  src.value = store.get(ckey()) || startCode(); errLine=0; curLine=0; highlightCode(); src.scrollTop=0; syncScroll(); showRegs(); serOpen(/usart|TXREG|RCREG|printf|uart_/i.test(src.value)); if(auto) run(); }
+$('copyBtn').onclick=async()=>{ try{ await navigator.clipboard.writeText(src.value); $('copyBtn').innerHTML=icon('check'); }catch(e){ src.select(); } setTimeout(()=>$('copyBtn').innerHTML=icon('copy'),1500); };
+const right=$('right');
+function maxi(which){ const k=which+'-max', on=!right.classList.contains(k); right.classList.remove('info-max','code-max'); if(on) right.classList.add(k);
+  $('codeMax').innerHTML=icon(right.classList.contains('code-max')?'shrink':'expand'); const ie=$('infoMax'); if(ie) ie.innerHTML=icon(right.classList.contains('info-max')?'shrink':'expand'); }
+$('codeMax').onclick=()=>maxi('code');
+
+/* ---------- schematic ---------- */
+function schematic(keys){
+  const S='#1b2c44', A='#f86b1d';
+  const rows=[]; const add=(h,draw)=>rows.push({h,draw});
+  const W_=(x1,y1,x2,y2)=>`<path d="M${x1} ${y1}L${x2} ${y2}"/>`;
+  const R=(x,y,lab)=>`<path d="M${x} ${y}h6l3-6 6 12 6-12 6 12 6-12 3 6h6"/><text x="${x+21}" y="${y-10}" class="sl" text-anchor="middle">${lab}</text>`; // 42 wide horiz
+  const RV=(x,y,lab)=>`<path d="M${x} ${y}v6l-6 3 12 6-12 6 12 6-12 3 6 3v6"/><text x="${x+12}" y="${y+26}" class="sl">${lab}</text>`; // 42 tall vert
+  const G=(x,y)=>`<path d="M${x} ${y}v6M${x-9} ${y+6}h18M${x-6} ${y+10}h12M${x-3} ${y+14}h6"/>`;
+  const V=(x,y)=>`<path d="M${x} ${y}v-8M${x-8} ${y-8}h16"/><text x="${x}" y="${y-13}" class="sl" text-anchor="middle">+5 V</text>`;
+  const dot=(x,y)=>`<circle cx="${x}" cy="${y}" r="2.8" fill="${S}" stroke="none"/>`;
+  const box=(x,y,w,h,t1,t2)=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="4"/><text x="${x+w/2}" y="${y+h/2-(t2?3:-4)}" class="sb" text-anchor="middle">${t1}</text>${t2?`<text x="${x+w/2}" y="${y+h/2+12}" class="sl" text-anchor="middle">${t2}</text>`:''}`;
+  const sw=(x,y)=>`<path d="M${x} ${y}h8M${x+8} ${y}l20-9M${x+30} ${y}h8"/>${dot(x+8,y)}${dot(x+30,y)}`; // 38 wide
+  const map={
+    chip:()=>add(80,(y,pin)=>{ pin('MCLR',y+52); return `${W_(130,y+52,250,y+52)}${dot(190,y+52)}${RV(190,y+10,'10k')}${V(190,y+10)}${sw(250,y+52)}${G(288,y+52)}<text x="269" y="${y+76}" class="sl" text-anchor="middle">RESET</text>`; }),
+    crystal:()=>add(84,(y,pin)=>{ pin('OSC1',y+16); pin('OSC2',y+52); return `${W_(130,y+16,280,y+16)}${W_(130,y+52,310,y+52)}<path d="M236 ${y+16}v10M236 ${y+42}v10M228 ${y+26}h16M228 ${y+42}h16"/><rect x="229" y="${y+29}" width="14" height="10" fill="#fff"/>${dot(236,y+16)}${dot(236,y+52)}<text x="176" y="${y+38}" class="sl">20 MHz</text><path d="M280 ${y+16}v6M272 ${y+22}h16M272 ${y+27}h16M280 ${y+27}v4"/>${G(280,y+31)}<path d="M310 ${y+52}v6M302 ${y+58}h16M302 ${y+63}h16M310 ${y+63}v4"/>${G(310,y+67)}<text x="292" y="${y+12}" class="sl">22 pF ×2</text>`; }),
+    leds:()=>add(56,(y,pin)=>{ pin('RD0–7',y+22); return `${W_(130,y+22,170,y+22)}${R(170,y+22,'330 Ω')}${W_(218,y+22,236,y+22)}<path d="M236 ${y+12}v20l18-10z" fill="#ffd2c9"/><path d="M254 ${y+12}v20M254 ${y+22}h14"/><path d="M246 ${y+8}l6-6M251 ${y+11}l6-6" stroke="${A}"/>${G(268,y+22)}<text x="290" y="${y+26}" class="sl">× 8, active high</text>`; }),
+    seg:()=>add(92,(y,pin)=>{ pin('RD0–3',y+20); pin('RE0',y+50); pin('RE1',y+72); return `<path d="M130 ${y+20}h74" stroke-width="3.2"/><path d="M160 ${y+14}l8 12" stroke-width="1.2"/><text x="172" y="${y+13}" class="sl">4 · BCD</text>${W_(130,y+50,204,y+50)}${W_(130,y+72,204,y+72)}<text x="146" y="${y+46}" class="sl">LE left</text><text x="146" y="${y+68}" class="sl">LE right</text>${box(204,y+8,72,74,'CD4511','× 2')}<path d="M276 ${y+45}h18" stroke-width="3.2"/>${box(294,y+14,62,62,'8 8','CC')}`; }),
+    lcd:()=>add(112,(y,pin)=>{ pin('RD0–7',y+18); pin('RA2',y+46); pin('RA3',y+70); pin('RA1',y+94); return `<path d="M130 ${y+18}h120" stroke-width="3.2"/><path d="M186 ${y+12}l8 12" stroke-width="1.2"/><text x="198" y="${y+12}" class="sl">8</text>${W_(130,y+46,250,y+46)}${W_(130,y+70,250,y+70)}${W_(130,y+94,250,y+94)}<text x="196" y="${y+42}" class="sl">RS</text><text x="196" y="${y+66}" class="sl">E</text><text x="176" y="${y+90}" class="sl">backlight</text>${box(250,y+4,96,96,'LCD 16×2','HD44780')}<text x="270" y="${y+112}" class="sl">R/W → GND</text>`; }),
+    buzzer:()=>add(64,(y,pin)=>{ pin('RC2',y+22); return `${W_(130,y+22,176,y+22)}<rect x="176" y="${y+14}" width="40" height="16" rx="3"/><text x="196" y="${y+26}" class="sl" text-anchor="middle">JP10</text>${W_(216,y+22,240,y+22)}<path d="M240 ${y+10}h20v24h-20z"/><path d="M260 ${y+10}l12-8v40l-12-8"/><path d="M250 ${y+34}v8"/>${G(250,y+42)}<text x="282" y="${y+26}" class="sl">active buzzer</text>`; }),
+    jp10:()=>{},
+    buttons:()=>add(92,(y,pin)=>{ pin('RB0–2',y+50); return `${W_(130,y+50,158,y+50)}${R(158,y+50,'1k')}${W_(200,y+50,226,y+50)}${dot(214,y+50)}${RV(214,y+8,'10k')}${V(214,y+8)}${sw(226,y+50)}${G(264,y+50)}<text x="280" y="${y+54}" class="sl">SW1–SW3</text><text x="232" y="${y+78}" class="sl">pressed = 0</text>`; }),
+    keypad:()=>add(96,(y,pin)=>{ pin('RD4–7',y+22); pin('RB0–3',y+66); return `<path d="M130 ${y+22}h124" stroke-width="3.2"/><text x="176" y="${y+16}" class="sl">rows (out)</text><path d="M130 ${y+66}h124" stroke-width="3.2"/><text x="170" y="${y+60}" class="sl">columns (in)</text><text x="160" y="${y+86}" class="sl">10k pull-ups</text>${box(254,y+6,96,80,'KEYPAD','4 × 4')}`; }),
+    ind:()=>add(56,(y,pin)=>{ pin('RA·RB·RE',y+22); return `${W_(130,y+22,170,y+22)}${R(170,y+22,'470 Ω')}${W_(218,y+22,236,y+22)}<path d="M236 ${y+12}v20l18-10z" fill="#ffd2c9"/><path d="M254 ${y+12}v20M254 ${y+22}h14"/>${G(268,y+22)}<text x="290" y="${y+26}" class="sl">indicator per pin</text>`; }),
+    pot:()=>add(100,(y,pin)=>{ pin('AN0',y+50); return `${W_(130,y+50,170,y+50)}<rect x="170" y="${y+40}" width="40" height="20" rx="3"/><text x="190" y="${y+54}" class="sl" text-anchor="middle">JP</text><path d="M210 ${y+44}l26-18M210 ${y+56}l26 18"/><path d="M256 ${y+16}v6M256 ${y+50}v8"/><rect x="249" y="${y+4}" width="14" height="26" fill="#fff" transform="translate(0 4)"/>${V(256,y+8)}<text x="270" y="${y+24}" class="sl">10k pot</text><rect x="240" y="${y+66}" width="34" height="18" rx="9"/><text x="282" y="${y+79}" class="sl">LM35 (10 mV/°C)</text>`; }),
+    stepper:()=>add(92,(y,pin)=>{ pin('RB4–7',y+22); pin('RC2',y+64); return `<path d="M130 ${y+22}h80" stroke-width="3.2"/><text x="160" y="${y+16}" class="sl">MO1–MO4</text>${W_(130,y+64,210,y+64)}<text x="150" y="${y+60}" class="sl">EN (JP10 PWM)</text>${box(210,y+8,64,70,'L293D','driver')}<path d="M274 ${y+43}h18" stroke-width="3.2"/><circle cx="318" cy="${y+43}" r="24"/><text x="318" y="${y+47}" class="sb" text-anchor="middle">STEP</text>`; }),
+    dcmotor:()=>add(112,(y,pin)=>{ pin('RB4',y+18); pin('RB5',y+40); pin('RC2',y+62); pin('RA4',y+94); return `${W_(130,y+18,210,y+18)}${W_(130,y+40,210,y+40)}${W_(130,y+62,210,y+62)}<text x="150" y="${y+14}" class="sl">IN1</text><text x="150" y="${y+36}" class="sl">IN2</text><text x="150" y="${y+58}" class="sl">EN / PWM</text>${box(210,y+6,64,66,'L293D','')}<path d="M274 ${y+40}h20"/><circle cx="316" cy="${y+40}" r="22"/><text x="316" y="${y+45}" class="sb" text-anchor="middle">M</text>${W_(130,y+94,290,y+94)}<text x="150" y="${y+90}" class="sl">T0CKI ← IR sensor (ENC)</text><rect x="290" y="${y+84}" width="40" height="20" rx="3"/>`; }),
+    uart:()=>add(74,(y,pin)=>{ pin('RC6 TX',y+20); pin('RC7 RX',y+50); return `${W_(130,y+20,250,y+20)}${W_(130,y+50,250,y+50)}<path d="M240 ${y+16}l8 4-8 4" fill="${S}"/><path d="M140 ${y+46}l-8 4 8 4" fill="${S}"/>${box(250,y+4,96,62,'USB-UART','→ PC')}`; }),
+  };
+  keys.forEach(k=>map[k]&&map[k]());
+  if(!rows.length) map.chip();
+  const H=rows.reduce((a,r)=>a+r.h+14,24);
+  let body='', y=30; const pins=[];
+  const pin=(n,py)=>pins.push([n,py]);
+  for(const r of rows){ body+=r.draw(y,pin); y+=r.h+14; }
+  const chipH=H-14;
+  const pinTxt=pins.map(([n,py])=>`<text x="122" y="${py+4}" class="sp" text-anchor="end">${n}</text>`).join('');
+  return `<svg viewBox="0 0 410 ${H+10}" xmlns="http://www.w3.org/2000/svg" aria-label="Schematic"><style>.sl{font:500 10.5px 'Barlow',sans-serif;fill:#6e7277;stroke:none}.sb{font:600 12px 'Barlow Semi Condensed',sans-serif;fill:#0f2239;stroke:none;letter-spacing:.04em}.sp{font:500 10.5px 'JetBrains Mono',monospace;fill:#0f2239;stroke:none}</style>
+   <g fill="none" stroke="${S}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+   <rect x="14" y="14" width="116" height="${chipH}" rx="6" fill="#fffdf9"/><text x="24" y="32" class="sb">PIC18F4550</text>${pinTxt}${body}</g></svg>`;
+}
+const SNOTES={
+  chip:'MCLR is held high by a pull-up; the reset button pulls it low.',
+  crystal:'The 20 MHz crystal with two small capacitors sets Fosc. One instruction cycle is 4 / Fosc = 0.2 µs.',
+  leds:'Each LED has its own series resistor, so a 1 on RDx lights it.',
+  ind:'Most pins also drive a small indicator LED through a 470 Ω resistor network.',
+  seg:'Both CD4511 decoders read the BCD code on RD0–RD3. Each latch enable (RE0, RE1) is pulled up by 10k: low means follow RD0–RD3, high means hold. Codes 10–15 blank the digit.',
+  lcd:'R/W is tied to ground, so the program can only write to the LCD (and must wait instead of reading the busy flag). RA1 drives the backlight through a transistor.',
+  buzzer:'The active buzzer has its own oscillator: it sounds while RC2 is high, when JP10 connects it.',
+  buttons:'A 10k pull-up holds each pin at 1 and a 1k resistor protects it; pressing the switch pulls the column to ground.',
+  keypad:'Rows are driven from RD4–RD7, columns read on RB0–RB3 through pull-ups. A key only reads 0 while its row is driven low.',
+  pot:'A jumper connects AN0 to the potentiometer (0–5 V), the LM35 (10 mV per °C) or an external input.',
+  stepper:'The L293D powers the coils from MO1–MO4 (RB4–RB7) when its enable (RC2) is high. Each change of the coil pattern turns the shaft 1.8°.',
+  dcmotor:'IN1 and IN2 set the direction; the PWM duty on the enable pin (RC2) sets the speed. The slotted disc gives 16 transitions per turn on T0CKI.',
+  uart:'TX on RC6 goes through a USB-UART bridge to the PC; on this page, to the serial monitor.',
+};
+/* ---------- info tabs ---------- */
+const TABS=[['overview','Overview'],['tasks','Tasks'],['schematic','Schematic'],['pinout','Pinout'],['mplab','MPLAB X'],['specs','Specs']];
+function setTab(t){ tab=t; renderInfo(); }
+function tabsHTML(){ return TABS.map(([k,n])=>`<button role="tab" aria-selected="${k===tab}" class="${k===tab?'on':''}" data-t="${k}" tabindex="${k===tab?0:-1}">${k==='tasks'&&isLab()?'Procedure':n}</button>`).join(''); }
+$('tabs').addEventListener('click',e=>{ const b=e.target.closest('button'); if(b){ if(right.classList.contains('code-max')) maxi('code'); setTab(b.dataset.t); } });
+$('tabs').addEventListener('keydown',e=>{ const i=TABS.findIndex(x=>x[0]===tab); const d=e.key==='ArrowRight'?1:e.key==='ArrowLeft'?-1:0; if(d){ e.preventDefault(); setTab(TABS[(i+d+TABS.length)%TABS.length][0]); $('tabs').querySelector('.on').focus(); } });
+const MPLAB=`<div class="num">Build it on the real PTK40A</div><h2>MPLAB X</h2>
+<p>Every program on this page builds in MPLAB X IDE: C with the <b>XC8</b> compiler, assembly with the <b>pic-as</b> assembler that ships with XC8 (v2.20 or later). The old MPASM assembler is no longer part of MPLAB X. Then program the PTK40A's UIC00B with <b>PICkit 2</b>: Tools → Check Communication, File → Import HEX (<i>Project</i>.X → dist → default → production), Write.</p>
+<h3>C project (XC8)</h3>
+<div class="mp"><ol><li><b>File → New Project</b> → Microchip Embedded → Standalone Project.</li>
+<li>Device <b>PIC18F4550</b>; tool: Simulator (or your programmer).</li>
+<li>Compiler: <b>XC8</b>.</li>
+<li>File → New File → C → C Source File, paste the code, then Build (Production → Build Main Project).</li>
+<li>Labs 4–7 use <code>lcd.h</code>, <code>timer0.h</code>, <code>usart.h</code> or <code>pwm.h</code>: add the file from Brighten to <i>Header Files</i>. The simulator has its own copies built in.</li></ol></div>
+<h3>Assembly project (pic-as)</h3>
+<div class="mp"><ol><li>Create the project the same way, but choose the <b>pic-as</b> toolchain.</li>
+<li>File → New File → Assembler → <b>.asm</b>, as in the lab manual. If <code>#include &lt;xc.inc&gt;</code> is not found, name the file with a capital <b>.S</b> so it is preprocessed.</li>
+<li>The reset psect (<code>resetVect</code> in the labs, <code>resetVec</code> in the lessons) must sit at address 0. If the program does not start, open <b>Project Properties → pic-as Linker → Custom linker options</b> and enter <code>-presetVect=0h</code> (use your psect's name).</li>
+<li>For interrupts, place the vector psect at 0x0008 the same way, e.g. <code>-pisrhVec=08h</code> (Experiment 3) or <code>-pintVec=08h</code> (Lesson 11).</li>
+<li>Build, then program with PICkit 2.</li></ol></div>
+<h3>Writing pic-as code</h3>
+<table class="t"><tr><td>Access bank</td><td>End file instructions with <code>a</code> (as in the labs) or <code>c</code>: <code>movwf LATD, a</code></td></tr>
+<tr><td>Destination</td><td><code>w</code> or <code>f</code>: <code>incf count, f, a</code></td></tr>
+<tr><td>Labels</td><td>Need a colon: <code>loop:</code></td></tr>
+<tr><td>Numbers</td><td><code>0x3F</code>, <code>3Fh</code>, <code>00111111B</code>, <code>63</code>, <code>'A'</code></td></tr>
+<tr><td>Variables</td><td>A file register such as <code>0x10</code>, or <code>PSECT udata_acs</code> then <code>count: DS 1</code></td></tr>
+<tr><td>Bits</td><td>Use the bit number, e.g. <code>bsf INTCON, 7, a ; GIE</code></td></tr>
+<tr><td>Fast return</td><td><code>retfie f</code> restores W, STATUS and BSR</td></tr></table>
+<p>The simulator checks the same rules and gives a hint when something would build differently in MPLAB X. Timing follows the 20 MHz clock instruction by instruction, but always confirm on the real board.</p>`;
+const WIRING=`<table class="t"><tr><th>Pins</th><th>Connected to</th></tr>
+<tr><td>RD0–RD7</td><td>8 LEDs (active high), LCD data, 7-segment BCD (RD0–RD3), keypad rows (RD4–RD7)</td></tr>
+<tr><td>RB0–RB2</td><td>SW1–SW3, active low with 10k pull-ups</td></tr>
+<tr><td>RB0–RB3</td><td>Keypad columns KC1–KC4 (also INT0–INT2 on RB0–RB2)</td></tr>
+<tr><td>RB4–RB7</td><td>L293D: stepper MO1–MO4, or DC motor IN1 / IN2 on RB4 / RB5</td></tr>
+<tr><td>RE0, RE1</td><td>CD4511 latch enables: left / right digit (low = follow)</td></tr>
+<tr><td>RA2, RA3, RA1</td><td>LCD RS, E, backlight</td></tr>
+<tr><td>RC2</td><td>Buzzer or PWM / L293D enable (JP10)</td></tr>
+<tr><td>RA4 / T0CKI</td><td>Encoder IR sensor (ENC)</td></tr>
+<tr><td>RA0 / AN0</td><td>Potentiometer, LM35 or external input (jumper)</td></tr>
+<tr><td>RC6, RC7</td><td>UART TX / RX</td></tr>
+<tr><td>OSC1, OSC2</td><td>20 MHz crystal</td></tr></table>
+<p>Indicator LEDs sit on RA1–RA3, RA5, RB4–RB7, RC2, RE0–RE2 and ENC. On the chip drawing, a red dot is an output driven high, a dark dot an output driven low and a blue ring an input.</p>`;
+const SPECS=`<div class="num">Microchip PIC18F4550</div><h2>Specifications</h2>
+    <div class="feat"><span class="pi">${icon('chip')}</span><span>8-bit core, up to 48 MHz (12 MIPS); 20 MHz on the PTK40A</span></div>
+    <div class="feat"><span class="pi">${icon('serial')}</span><span>Full-speed USB 2.0 and an EUSART on the chip</span></div>
+    <div class="feat"><span class="pi">${icon('knob')}</span><span>13-channel, 10-bit ADC</span></div>
+    <table class="t"><tr><th>Item</th><th>Value</th></tr>
+    <tr><td>Program memory</td><td>32 KB flash (16384 single-word instructions)</td></tr><tr><td>Data memory</td><td>2048 bytes SRAM, 256 bytes EEPROM</td></tr>
+    <tr><td>I/O pins</td><td>35 (ports A–E), 40-pin DIP</td></tr><tr><td>Timers</td><td>Timer0 (8/16-bit), Timer1, Timer3 (16-bit), Timer2 (8-bit)</td></tr>
+    <tr><td>Capture / PWM</td><td>1 CCP, 1 ECCP</td></tr><tr><td>Serial</td><td>EUSART, MSSP (SPI / I²C), SPP, USB 2.0 full speed</td></tr>
+    <tr><td>Other</td><td>2 comparators, 32-level stack, 8×8 hardware multiplier</td></tr><tr><td>Interrupts</td><td>INT0–INT2, port change, two priority levels (0x0008, 0x0018)</td></tr></table>
+    <p>Check exact figures against the Microchip datasheet before you rely on them in a report.</p>`;
+const chkKey = i => `picl-labchk-${curLab().id}-${i}`;
+function renderInfo(){
+  $('tabs').innerHTML=tabsHTML();
+  const maxIc=icon(right.classList.contains('info-max')?'shrink':'expand');
+  let h=`<button class="expand" id="infoMax" aria-label="Expand panel" title="Expand panel">${maxIc}</button>`;
+  if(isLab()) h+=labInfo(); else h+=lessonInfo();
+  $('infoBody').innerHTML=h; $('infoBody').scrollTop=0;
+  $('infoMax').onclick=()=>{ maxi('info'); };
+  if(tab!=='tasks') return;
+  if(isLab()){
+    bindSteps();
+  } else {
+    const l=LESSONS[cur];
+    $('prev').onclick=()=>go(cur-1); $('next').onclick=()=>go(cur+1);
+    $('mark').onclick=()=>{ done.has(l.id)?done.delete(l.id):done.add(l.id); store.set('picl-done',JSON.stringify([...done])); renderInfo(); renderProgress(); renderStrip(); };
+    $('infoBody').querySelectorAll('.tasks input').forEach(cb=>cb.onchange=()=>{ const v=[...$('infoBody').querySelectorAll('.tasks input')].filter(x=>x.checked).map(x=>'|'+x.dataset.t+'|').join(''); store.set((lang==='asm'?'picl-atasks-':'picl-tasks-')+l.id,v); });
+  }
+}
+function schematicTab(keys, num, extra){
+  return `<div class="num">${num}</div><h2>Schematic</h2><div class="sch">${schematic(keys)}</div><div class="sch-notes">${extra||''}${keys.filter(k=>SNOTES[k]).map(k=>`<p><b>${PARTS[k].t}.</b> ${SNOTES[k]}</p>`).join('')}<p>Everything is already wired on the PTK40A; jumpers choose between shared functions.</p></div>`;
+}
+function lessonInfo(){
+  const l=LESSONS[cur], isDone=done.has(l.id);
+  if(tab==='overview') return lang==='asm' ? `<div class="num">Lesson ${cur+1} of ${LESSONS.length} · ${secOf(cur)} · assembly</div><h2>${l.title}</h2><p class="goal">${l.goal}</p><h3>In assembly</h3>${ASM[cur].note}<h3>Background</h3>${l.body}` : `<div class="num">Lesson ${cur+1} of ${LESSONS.length} · ${secOf(cur)}</div><h2>${l.title}</h2><p class="goal">${l.goal}</p>${l.body}`;
+  if(tab==='tasks'){ const tk=lang==='asm'?'picl-atasks-':'picl-tasks-', saved=store.get(tk+l.id)||'', tlist=lang==='asm'?ASM[cur].tasks:l.tasks;
+    return `<div class="num">Lesson ${cur+1} · ${l.title}</div><h2>Try it yourself</h2><p>Change the code, press Run, and tick each task when it works on the simulated board.</p>
+    <ul class="tasks">${tlist.map((t,i)=>`<li><label><input type="checkbox" data-t="${i}" ${saved.includes('|'+i+'|')?'checked':''}><span>${t}</span></label></li>`).join('')}</ul>
+    <div class="lnav"><button class="btn" id="prev" ${cur?'':'disabled'}>${icon('left')} Prev</button><button class="btn ${isDone?'ok':''}" id="mark">${isDone?icon('check')+' Completed':'Mark complete'}</button><button class="btn pri" id="next" ${cur<LESSONS.length-1?'':'disabled'}>Next ${icon('right')}</button></div>`; }
+  if(tab==='schematic') return schematicTab(Object.keys(LP[cur]), `Lesson ${cur+1} · what this lesson uses`);
+  return commonTab();
+}
+function commonTab(){
+  if(tab==='mplab') return MPLAB;
+  if(tab==='pinout') return `<div class="num">PTK40A training kit</div><h2>Pinout</h2><p>What each pin is wired to on the PTK40A, from the lab manual schematics.</p>${WIRING}`;
+  return SPECS;
+}
+
+/* ---------- step-by-step lab procedure ---------- */
+let stepI = 0;
+const PRE = ['I have read the objectives and the introduction (Overview tab).', 'The hardware is set up as described: jumpers, MPLAB X project and header files.'];
+const chkHas = (key, n) => { const s = store.get(key) || ''; for (let j = 0; j < n; j++) if (!s.includes('|' + j + '|')) return false; return true; };
+const stepKey = (lb, k) => k === 0 ? `picl-labchk-${lb.id}-pre` : `picl-labchk-${lb.id}-${k - 1}`;
+const stepList = lb => [{ name:'Before you start', checks:PRE }, ...lb.parts.map(p => ({ name:p.name, checks:p.checks, part:p })), { name:'Report and finish', checks:null }];
+const stepDone = (lb, k) => { const st = stepList(lb)[k]; return st.checks ? chkHas(stepKey(lb, k), st.checks.length) : labDone.has(lb.id); };
+const shortName = s => s.replace(/^(Part [A-Z0-9]+|Task \w+|[A-D])[.:]\s*/,'$1 · ').split(':')[0];
+function checklist(key, items){ const saved = store.get(key) || ''; return `<ul class="tasks" data-key="${key}">${items.map((t,j)=>`<li><label><input type="checkbox" data-t="${j}" ${saved.includes('|'+j+'|')?'checked':''}><span>${t}</span></label></li>`).join('')}</ul>`; }
+function labSteps(lb){
+  const steps = stepList(lb), T = steps.length, k = Math.min(stepI, T - 1), st = steps[k];
+  let h = `<div class="num">${lb.num} · procedure · step ${k+1} of ${T}</div><h2>${st.name}</h2>
+  <ol class="steps" aria-label="Procedure steps">${steps.map((s,i)=>`<li><button class="step ${i===k?'cur':''} ${stepDone(lb,i)?'ok':''}" data-step="${i}" aria-current="${i===k?'step':'false'}" title="${s.name.replace(/"/g,'&quot;')}"><span class="sn">${stepDone(lb,i)?icon('check'):i+1}</span><span class="sl2">${i===0?'Start':i===T-1?'Finish':shortName(s.name)}</span></button></li>`).join('')}</ol>`;
+  if (k === 0) h += `<div class="setup"><b>Hardware set-up.</b> ${lb.setup.replace(/^<p>|<\/p>$/g,'')}</div>${lb.prelab?`<p><b>Pre-lab:</b> ${lb.prelab}</p>`:''}${SIMNOTE(lb.sim)}<p>Work through the steps in order. Each step loads its program into the editor on the right. Tick every item in every step; the last step then lets you complete the session.</p>${checklist(stepKey(lb,0), PRE)}`;
+  else if (k < T - 1) { const p = st.part;
+    h += `<div class="pfile">${icon('doc')} ${p.file} · ${p.lang==='asm'?'pic-as':'XC8'} · loaded in the editor${Object.keys(p.jp||{}).length?' · jumpers set':''}</div>${p.task}<h3>Check off</h3>${checklist(stepKey(lb,k), p.checks)}`; }
+  else {
+    const missing = steps.slice(0, -1).map((s,i)=>[s,i]).filter(([s,i])=>!stepDone(lb,i));
+    h += `<h3>For your report</h3><ol class="qs">${lb.questions.map(q=>`<li>${q}</li>`).join('')}</ol>
+    ${lb.leave!==undefined?lb.leave:'<p class="muted">Before you leave: power off the PTK40A, put the USB cable back in the kit, close MPLAB X and PICkit 2, shut down the PC and submit the report on Brighten.</p>'}
+    <div class="finish ${labDone.has(lb.id)?'ok':''}">${labDone.has(lb.id)
+      ? `${icon('check')}<div><b>Session complete.</b> Every step is ticked off for ${lb.num}.</div>`
+      : missing.length
+        ? `<div><b>Not complete yet.</b> Tick every item in: ${missing.map(([s,i])=>`<button class="linkb" data-step="${i}">step ${i+1} (${shortName(s.name)})</button>`).join(', ')}.</div>`
+        : `<div><b>All steps are ticked off.</b> Mark the session as complete.</div><button class="btn pri" id="completeLab">${icon('check')} Complete session</button>`}</div>`;
+  }
+  h += `<div class="stepnav"><button class="btn" id="stepPrev" ${k?'':'disabled'}>${icon('left')} ${k?'Step '+k:'Back'}</button><button class="btn pri" id="stepNext" ${k<T-1?'':'disabled'}>${k<T-1?'Step '+(k+2):'Done'} ${icon('right')}</button></div>`;
+  return h;
+}
+async function goStep(i){
+  const lb = curLab(), T = stepList(lb).length; i = Math.max(0, Math.min(T-1, i)); stepI = i; store.set('picl-labstep-'+lb.id, String(i));
+  if (i >= 1 && i <= lb.parts.length && partI !== i-1) await selectPart(i-1, false, true); else renderInfo();
+  $('infoBody').scrollTop = 0;
+}
+function bindSteps(){
+  const lb = curLab();
+  $('infoBody').querySelectorAll('[data-step]').forEach(b=>b.onclick=()=>goStep(+b.dataset.step));
+  $('stepPrev').onclick=()=>goStep(stepI-1); $('stepNext').onclick=()=>goStep(stepI+1);
+  $('infoBody').querySelectorAll('ul.tasks[data-key]').forEach(ul=>ul.querySelectorAll('input').forEach(cb=>cb.onchange=()=>{
+    store.set(ul.dataset.key, [...ul.querySelectorAll('input')].filter(x=>x.checked).map(x=>'|'+x.dataset.t+'|').join(''));
+    const all = stepList(lb).slice(0,-1).every((_,i)=>stepDone(lb,i)); if(!all && labDone.has(lb.id)){ labDone.delete(lb.id); store.set('picl-labdone',JSON.stringify([...labDone])); renderProgress(); renderStrip(); }
+    const top=$('infoBody').scrollTop; renderInfo(); $('infoBody').scrollTop=top; }));
+  const c=$('completeLab'); if(c) c.onclick=()=>{ labDone.add(lb.id); store.set('picl-labdone',JSON.stringify([...labDone])); store.set('picl-labdate-'+lb.id, new Date().toLocaleString('en-GB')); renderInfo(); renderProgress(); renderStrip(); setEmbedTitle(); };
+}
+
+function labInfo(){
+  const lb=curLab(), isDone=labDone.has(lb.id);
+  if(tab==='overview') return `<div class="num">${lb.num} · EEEB3011</div><h2>${lb.title}</h2><p class="goal">${lb.goal}</p>
+    <h3>Objectives</h3><ul class="obj">${lb.objectives.map(o=>`<li>${o}</li>`).join('')}</ul>${lb.prelab?`<p><b>Pre-lab:</b> ${lb.prelab}</p>`:''}
+    <h3>Introduction</h3>${lb.intro}${SIMNOTE(lb.sim)}`;
+  if(tab==='tasks') return labSteps(lb);
+  if(tab==='schematic') return schematicTab(Object.keys(lb.callouts), `${lb.num} · circuits used`, `<div class="setup"><b>Hardware set-up.</b> ${lb.setup.replace(/^<p>|<\/p>$/g,'')}</div>`);
+  return commonTab();
+}
+
+const AREF=`<h3>PIC18 instructions (pic-as)</h3><table class="t">
+<tr><td>movlw k</td><td>W = k</td></tr><tr><td>movwf f, c</td><td>f = W</td></tr><tr><td>movf f, w, c</td><td>W = f (sets Z, N)</td></tr><tr><td>movff fs, fd</td><td>fd = fs</td></tr>
+<tr><td>clrf / setf f, c</td><td>f = 0 / f = 0xFF</td></tr><tr><td>bsf / bcf f, b, c</td><td>set / clear bit b</td></tr><tr><td>btg f, b, c</td><td>toggle bit b</td></tr>
+<tr><td>btfss / btfsc f, b, c</td><td>skip next if bit set / clear</td></tr><tr><td>incf / decf f, d, c</td><td>± 1</td></tr><tr><td>decfsz f, d, c</td><td>− 1, skip next if 0</td></tr>
+<tr><td>addwf / subwf f, d, c</td><td>f + W / f − W (C = 1: no borrow)</td></tr><tr><td>addlw / sublw k</td><td>W + k / k − W</td></tr>
+<tr><td>andlw / iorlw / xorlw k</td><td>W AND / OR / XOR k</td></tr><tr><td>comf f, d, c</td><td>invert every bit</td></tr><tr><td>rlncf / rrncf f, d, c</td><td>rotate left / right</td></tr><tr><td>rlcf / rrcf f, d, c</td><td>rotate through C</td></tr>
+<tr><td>cpfseq / cpfsgt / cpfslt f, c</td><td>skip next if f = / &gt; / &lt; W</td></tr><tr><td>mullw k</td><td>PRODH:PRODL = W × k</td></tr>
+<tr><td>bra / goto label</td><td>jump</td></tr><tr><td>bz bnz bc bnc bn bnn</td><td>branch on Z, C, N</td></tr><tr><td>call / return</td><td>subroutine</td></tr><tr><td>retlw k</td><td>return with W = k</td></tr>
+<tr><td>retfie f</td><td>return from interrupt (fast)</td></tr><tr><td>tblrd*+</td><td>TABLAT = program byte, TBLPTR + 1</td></tr><tr><td>lfsr n, addr</td><td>point FSRn at RAM</td></tr></table>
+<h3>STATUS bits</h3><table class="t"><tr><td>bit 0 C</td><td>carry / no borrow</td></tr><tr><td>bit 1 DC</td><td>digit carry</td></tr><tr><td>bit 2 Z</td><td>result was zero</td></tr><tr><td>bit 3 OV</td><td>signed overflow</td></tr><tr><td>bit 4 N</td><td>result negative (bit 7)</td></tr></table>
+<h3>Bit numbers used in the lessons</h3><table class="t"><tr><td>INTCON</td><td>7 GIE · 6 PEIE · 5 TMR0IE · 4 INT0IE · 2 TMR0IF · 1 INT0IF</td></tr><tr><td>INTCON2</td><td>6 INTEDG0 · 5 INTEDG1</td></tr><tr><td>T0CON</td><td>7 TMR0ON · 6 T08BIT</td></tr><tr><td>ADCON0</td><td>1 GO · 0 ADON</td></tr><tr><td>TXSTA</td><td>5 TXEN · 2 BRGH · 1 TRMT</td></tr><tr><td>RCSTA</td><td>7 SPEN</td></tr></table>`;
+const REF=`<h3>Ports</h3><table class="t"><tr><td>TRISx</td><td>1 = input, 0 = output</td></tr><tr><td>LATx</td><td>write outputs</td></tr><tr><td>PORTx</td><td>read pin levels</td></tr></table>
+<h3>Timer0 · T0CON</h3><table class="t"><tr><td>bit 7 TMR0ON</td><td>1 = run</td></tr><tr><td>bit 6 T08BIT</td><td>0 = 16-bit</td></tr><tr><td>bit 5 T0CS</td><td>0 = Fosc/4</td></tr><tr><td>bit 3 PSA</td><td>0 = use prescaler</td></tr><tr><td>bits 2–0 T0PS</td><td>000 = 1:2 … 111 = 1:256</td></tr></table>
+<h3>ADC</h3><table class="t"><tr><td>ADCON0</td><td>CHS (channel), GO, ADON</td></tr><tr><td>ADCON1</td><td>0x0E = AN0 only, 0x0D = AN0 + AN1, 0x0F = all digital</td></tr><tr><td>ADCON2</td><td>ADFM = 1 right-justified; ACQT; ADCS</td></tr><tr><td>Result</td><td>(ADRESH &lt;&lt; 8) | ADRESL</td></tr></table>
+<h3>Interrupts</h3><table class="t"><tr><td>INTCON</td><td>GIE, PEIE, TMR0IE/IF, INT0IE/IF</td></tr><tr><td>INTCON2</td><td>INTEDG0–2: 1 = rising edge</td></tr><tr><td>INTCON3</td><td>INT1IE/IF, INT2IE/IF</td></tr></table>
+<h3>UART at 20 MHz</h3><table class="t"><tr><td>9600 baud</td><td>BRGH = 1, SPBRG = 129</td></tr><tr><td>TXSTA</td><td>TXEN, BRGH, SYNC = 0, TRMT</td></tr><tr><td>RCSTA</td><td>SPEN = 1 turns the port on</td></tr></table>
+<h3>LCD commands</h3><table class="t"><tr><td>0x38</td><td>8-bit, 2 lines</td></tr><tr><td>0x0C</td><td>display on, cursor off</td></tr><tr><td>0x06</td><td>entry mode, move right</td></tr><tr><td>0x01</td><td>clear (about 2 ms)</td></tr><tr><td>0x80 / 0xC0</td><td>row 0 / row 1, + column</td></tr></table>
+<h3>7-segment (CD4511)</h3><table class="t"><tr><td>RD0–RD3</td><td>BCD digit 0–9 (10–15 = blank)</td></tr><tr><td>RE0 / RE1</td><td>left / right latch: low = follow, high = hold</td></tr></table>
+<h3>Keypad</h3><table class="t"><tr><td>Rows</td><td>RD4–RD7: drive one low at a time (0xEF, 0xDF, 0xBF, 0x7F)</td></tr><tr><td>Columns</td><td>RB0–RB3: a pressed key reads 0</td></tr></table>
+<h3>Motors (L293D)</h3><table class="t"><tr><td>Enable</td><td>RC2 with JP10 = PWM</td></tr><tr><td>Stepper</td><td>RB4–RB7, 1.8° per step</td></tr><tr><td>DC motor</td><td>IN1 RB4, IN2 RB5: 0,1 = CW · 1,0 = CCW</td></tr><tr><td>PWM (CCP1)</td><td>PR2 = period, T2CON = 0x05, CCP1CON = 0x0C, duty = CCPR1L:DC1B</td></tr></table>
+<h3>Timer0 as counter</h3><table class="t"><tr><td>T0CS = 1</td><td>clock from T0CKI (RA4, encoder)</td></tr><tr><td>T0SE = 1</td><td>count high-to-low edges</td></tr><tr><td>PSA = 1</td><td>no prescaler</td></tr></table>`;
+const TH=[
+ `<rect x="8" y="12" width="46" height="20" rx="3" fill="#1a1e1c"/><g fill="#c9ccc9">${[0,1,2,3,4,5,6].map(i=>`<rect x="${11+i*6}" y="8" width="3" height="4"/><rect x="${11+i*6}" y="32" width="3" height="4"/>`).join('')}</g><text x="31" y="25" font-size="7" font-family="JetBrains Mono" fill="#f86b1d" text-anchor="middle">PIC</text>`,
+ `<circle cx="31" cy="20" r="11" fill="#ff8a6b" opacity=".35"/><path d="M24 30V18a7 7 0 0 1 14 0v12z" fill="#e0372a"/><rect x="22" y="29" width="18" height="3" rx="1" fill="#a3261c"/><path d="M27 32v8M35 32v6" stroke="#9aa0a6" stroke-width="2"/>`,
+ [0,1,2,3,4].map(i=>`<circle cx="${9+i*11}" cy="22" r="4.5" fill="${i===2?'#e0372a':'#5a1a14'}"/>`).join('')+`<circle cx="31" cy="22" r="9" fill="#ff5a45" opacity=".25"/><path d="M38 34h10M44 31l4 3-4 3" stroke="#f86b1d" stroke-width="2" fill="none" stroke-linecap="round"/>`,
+ `<rect x="16" y="14" width="30" height="24" rx="4" fill="#26292a"/><circle cx="31" cy="26" r="8" fill="#e0372a"/><path d="M44 8l-6 6M48 13h-6" stroke="#f86b1d" stroke-width="2" stroke-linecap="round"/>`,
+ `<rect x="6" y="12" width="50" height="20" rx="4" fill="#fffbf6" stroke="#d6c6af"/><text x="31" y="26" font-size="11" font-family="JetBrains Mono" fill="#0f2239" text-anchor="middle">0101</text><circle cx="52" cy="36" r="5" fill="#e0372a"/>`,
+ `<rect x="18" y="4" width="26" height="36" rx="3" fill="#1e0807"/><g fill="#ff4a3a"><rect x="24" y="8" width="14" height="3" rx="1"/><rect x="36" y="10" width="3" height="11" rx="1"/><rect x="36" y="23" width="3" height="11" rx="1"/><rect x="24" y="33" width="14" height="3" rx="1"/><rect x="24" y="21" width="14" height="3" rx="1"/></g>`,
+ `<rect x="6" y="6" width="50" height="32" rx="3" fill="#1e0807"/>`+[12,34].map(x=>`<g fill="#ff4a3a"><rect x="${x+2}" y="10" width="11" height="2.6" rx="1"/><rect x="${x+12}" y="12" width="2.6" height="9" rx="1"/><rect x="${x+12}" y="22.5" width="2.6" height="9" rx="1"/><rect x="${x+2}" y="31" width="11" height="2.6" rx="1"/><rect x="${x}" y="12" width="2.6" height="9" rx="1"/></g>`).join(''),
+ `<circle cx="24" cy="22" r="13" fill="#121212"/><circle cx="24" cy="22" r="4" fill="#333"/><path d="M42 14a10 10 0 0 1 0 16M48 9a17 17 0 0 1 0 26" stroke="#e9a21c" stroke-width="2.2" fill="none" stroke-linecap="round"/>`,
+ `<circle cx="27" cy="22" r="15" fill="#1d4ed8"/><circle cx="27" cy="22" r="10" fill="#e7e7e2"/><path d="M27 22l6-7" stroke="#333" stroke-width="3" stroke-linecap="round"/><g fill="#e0372a">${[0,1,2].map(i=>`<rect x="${46+i*4}" y="${30-i*8}" width="3" height="${6+i*8}" rx="1"/>`).join('')}</g>`,
+ `<circle cx="31" cy="24" r="15" fill="#fffbf6" stroke="#0f2239" stroke-width="2.2"/><path d="M31 24V14M31 24l6 4" stroke="#f86b1d" stroke-width="2.4" stroke-linecap="round"/><rect x="27" y="4" width="8" height="4" rx="1" fill="#0f2239"/>`,
+ `<path d="M34 4 20 25h10l-4 15 15-22H31z" fill="#f86b1d"/><circle cx="12" cy="32" r="6" fill="#e0372a"/><circle cx="52" cy="14" r="4" fill="#e0372a"/>`,
+ `<rect x="4" y="8" width="54" height="28" rx="3" fill="#0d4f34"/><rect x="8" y="12" width="46" height="20" rx="2" fill="#a8cf4c"/><text x="31" y="26" font-size="8" font-family="JetBrains Mono" fill="#1d2b0c" text-anchor="middle">Hello</text>`,
+ `<rect x="6" y="6" width="50" height="32" rx="4" fill="#0f2239"/><path d="M12 15l5 4-5 4" stroke="#8ff0b9" stroke-width="2" fill="none"/><path d="M21 25h14" stroke="#8ff0b9" stroke-width="2"/><text x="40" y="20" font-size="7" font-family="JetBrains Mono" fill="#8ff0b9">TX</text>`,
+ `<rect x="10" y="4" width="42" height="36" rx="5" fill="#f2b84b"/><rect x="15" y="9" width="32" height="13" rx="2" fill="#a8cf4c"/><text x="31" y="19" font-size="8" font-family="JetBrains Mono" fill="#1d2b0c" text-anchor="middle">3.27</text><circle cx="31" cy="31" r="5" fill="#0f2239"/>`,
+];
+/* ---------- lesson / lab strip ---------- */
+const LTH=[
+ `<rect x="14" y="10" width="34" height="24" rx="3" fill="#1a1e1c"/><text x="31" y="26" font-size="8" font-family="JetBrains Mono" fill="#f86b1d" text-anchor="middle">PIC</text><rect x="4" y="34" width="54" height="5" rx="2" fill="#94a3b8"/>`,
+ `<rect x="6" y="8" width="50" height="28" rx="5" fill="#fffbf6" stroke="#d6c6af"/><text x="31" y="28" font-size="15" font-family="Barlow Semi Condensed" font-weight="700" fill="#0f2239" text-anchor="middle">+ − ⊕</text>`,
+ `<circle cx="16" cy="22" r="9" fill="#e0372a"/><rect x="30" y="8" width="26" height="28" rx="3" fill="#1e0807"/><text x="43" y="29" font-size="17" font-family="JetBrains Mono" fill="#ff4a3a" text-anchor="middle">7</text>`,
+ `<path d="M30 4 18 24h9l-4 16 14-21h-9z" fill="#f86b1d"/><circle cx="48" cy="12" r="4" fill="#e0372a"/><circle cx="48" cy="22" r="4" fill="#e0372a"/><circle cx="48" cy="32" r="4" fill="#5a1a14"/>`,
+ `<rect x="2" y="6" width="30" height="16" rx="2" fill="#a8cf4c"/><g fill="#3a3d40">${[0,1,2].map(r=>[0,1,2].map(c=>`<rect x="${36+c*8}" y="${6+r*11}" width="6" height="9" rx="1.5"/>`).join('')).join('')}</g><rect x="2" y="26" width="30" height="12" rx="2" fill="#1b1d1e"/>`,
+ `<circle cx="31" cy="22" r="18" fill="#e9e4d6" stroke="#bfb7a3"/>${[0,1,2,3,4,5,6,7].map(k=>{ const a=k*45*Math.PI/180; return `<path d="M31 22L${31+17*Math.sin(a)} ${22-17*Math.cos(a)}" stroke="#2c2a26" stroke-width="5"/>`; }).join('')}<circle cx="31" cy="22" r="5" fill="#c9ccc9"/>`,
+ `<rect x="4" y="8" width="26" height="28" rx="5" fill="#2b2f33"/><circle cx="17" cy="22" r="8" fill="#3b4046"/><path d="M17 22V15" stroke="#f2c94c" stroke-width="2.5"/><circle cx="46" cy="22" r="12" fill="#b45309"/><circle cx="46" cy="22" r="4" fill="#fde68a"/>`,
+ `<rect x="6" y="6" width="50" height="32" rx="4" fill="#0f2239"/><path d="M12 15l5 4-5 4" stroke="#8ff0b9" stroke-width="2" fill="none"/><text x="38" y="26" font-size="8" font-family="JetBrains Mono" fill="#8ff0b9" text-anchor="middle">TX RX</text>`,
+];
+const TH_LESSON = (()=>{ const t=[...TH]; return t; })();
+function renderTrack(){ document.querySelectorAll('#trackSeg button').forEach(b=>b.setAttribute('aria-checked', b.dataset.track===mode?'true':'false')); }
+document.querySelectorAll('#trackSeg button').forEach(b=>b.onclick=()=>{ if(b.dataset.track===mode) return; b.dataset.track==='lab' ? goLab(labI) : go(cur); });
+function renderStrip(){
+  const L=$('lessonList');
+  if(isLab()) L.innerHTML=LABS.map((l,i)=>`<button class="lcard ${i===labI?'cur':''} ${labDone.has(l.id)?'ok':''}" data-l="${i}" aria-current="${i===labI}"><svg class="th" viewBox="0 0 62 44" aria-hidden="true">${LTH[i]||''}</svg><b>${l.short}<br>${l.title.split(':')[0].replace(/ \(C\)$/,'')}</b><span class="ck">${labDone.has(l.id)?icon('check'):''}</span></button>`).join('');
+  else L.innerHTML=LESSONS.map((l,i)=>`<button class="lcard ${i===cur?'cur':''} ${done.has(l.id)?'ok':''}" data-i="${i}" aria-current="${i===cur}"><svg class="th" viewBox="0 0 62 44" aria-hidden="true">${TH[i]||''}</svg><b>${i+1}. ${l.title}</b><span class="ck">${done.has(l.id)?icon('check'):''}</span></button>`).join('');
+  const c=L.querySelector('.cur'); if(c) L.scrollTo({left:c.offsetLeft-L.clientWidth/2+c.offsetWidth/2,behavior:'auto'});
+}
+$('lessonList').addEventListener('click',e=>{ const b=e.target.closest('.lcard'); if(!b) return; if(b.dataset.l!=null) goLab(+b.dataset.l); else go(+b.dataset.i); });
+$('lPrev').innerHTML=icon('left'); $('lNext').innerHTML=icon('right');
+$('lPrev').onclick=()=>$('lessonList').scrollBy({left:-$('lessonList').clientWidth*.7}); $('lNext').onclick=()=>$('lessonList').scrollBy({left:$('lessonList').clientWidth*.7});
+function renderProgress(){
+  const n=isLab()?labDone.size:done.size, T=isLab()?LABS.length:LESSONS.length;
+  $('pfill').style.width=(100*n/T)+'%'; $('pcount').textContent=`${n}/${T}`; $('ptrack').setAttribute('aria-valuenow',n); $('ptrack').setAttribute('aria-valuemax',T);
+  $('secName').textContent=isLab()?'Lab experiments':secOf(cur);
+}
+
+/* ---------- side rail and flyouts ---------- */
+const NAV=[['home','Home','home'],['lessons','Lessons','book'],['labs','Labs','flask'],['board','Board','chip'],['ref','Reference','doc'],['settings','Settings','gear']];
+let fly=null;
+function renderNav(){ $('sideNav').innerHTML=NAV.map(([k,n,ic])=>`<li><button data-n="${k}" class="${(fly?fly===k:(k==='home'))?'is-on':''}" aria-expanded="${k!=='home'?String(fly===k):'false'}">${icon(ic)}<span>${n}</span></button></li>`).join(''); }
+$('sideNav').addEventListener('click',e=>{ const b=e.target.closest('button'); if(!b) return; const k=b.dataset.n;
+  if(k==='home'){ closeFly(); resetView(); setTab('overview'); right.classList.remove('info-max','code-max'); $('codeMax').innerHTML=icon('expand'); window.scrollTo({top:0,behavior:'smooth'}); return; }
+  fly===k? closeFly() : openFly(k); });
+$('flyX').innerHTML=icon('x'); $('flyX').onclick=()=>closeFly();
+document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeFly(); });
+document.addEventListener('pointerdown',e=>{ if(fly && !e.target.closest('.flyout') && !e.target.closest('.sidebar')) closeFly(); });
+function closeFly(){ fly=null; $('flyout').classList.remove('open'); $('flyout').setAttribute('aria-hidden','true'); renderNav(); }
+const segBtns=(jp,opts)=>`<div class="seg" role="radiogroup">${opts.map(([v,t])=>`<button role="radio" data-jp="${jp}" data-v="${v}" aria-checked="${jpCur(jp)===v}">${t}</button>`).join('')}</div>`;
+function openFly(k){
+  fly=k; renderNav(); const F=$('flyout'); F.classList.add('open'); F.setAttribute('aria-hidden','false');
+  let t='', h='';
+  if(k==='lessons'){ t='Lessons';
+    h=SECTIONS.map(([n,a,b])=>`<h3>${n}</h3>`+LESSONS.slice(a,b+1).map((l,j)=>{ const i=a+j; return `<button class="fly-row ${done.has(l.id)?'ok':''} ${!isLab()&&i===cur?'cur':''}" data-i="${i}"><span class="n">${done.has(l.id)?'✓':i+1}</span><span><b>${l.title}</b><small>${l.goal}</small></span></button>`; }).join('')).join(''); }
+  else if(k==='labs'){ t='Lab experiments';
+    h=`<p class="flyp">${typeof LABS_NOTE!=='undefined'?LABS_NOTE:'EEEB3011 Microprocessor System Lab: the lab manuals with their starter programs, ready to run on the simulated PTK40A.'}</p>`+LABS.map((l,i)=>`<button class="fly-row ${labDone.has(l.id)?'ok':''} ${isLab()&&i===labI?'cur':''}" data-l="${i}"><span class="n">${labDone.has(l.id)?'✓':(l.badge||(i?i:'P'))}</span><span><b>${l.num}: ${l.title}</b><small>${l.goal}</small></span></button>`).join(''); }
+  else if(k==='board'){ t='Board parts';
+    h=`<p class="flyp">Tap a part to find it on the PTK40A. Click SW1–SW3 (or hold keys 1–3) and the keypad keys, drag the POT, the LM35 and the encoder disc, and click the yellow jumper caps.</p>`+Object.entries(PARTS).map(([pk,p])=>`<button class="fly-row" data-p="${pk}"><span class="pi" style="color:${p.c}">${icon(p.ic)}</span><span><b>${p.t}</b><small>${p.pins} · ${p.d}</small></span></button>`).join(''); }
+  else if(k==='ref'){ t='Reference'; h=(lang==='asm'?AREF:'')+REF; }
+  else { t='Settings';
+    h=`<h3>Jumpers</h3>
+    <div class="set"><label><b>JP10 · RC2</b><small>Buzzer, or PWM / L293D enable for the motors.</small></label>${segBtns('jp10',[['buzzer','Buzzer'],['pwm','PWM']])}</div>
+    <div class="set"><label><b>JP20 / JP21 · L293D</b><small>Which motor the driver controls.</small></label>${segBtns('mjp',[['stepper','Stepper'],['dc','DC']])}</div>
+    <div class="set"><label><b>AN0 source</b><small>Potentiometer or LM35 temperature sensor.</small></label>${segBtns('anjp',[['pot','Pot'],['lm35','LM35']])}</div>
+    <h3>Inputs</h3>
+    <div class="set" style="display:block"><label for="potRange"><b>Potentiometer</b></label><div style="display:flex;gap:12px;align-items:center"><input type="range" id="potRange" min="0" max="1023" value="${M.pot}"><span class="val" id="potRangeV"></span></div></div>
+    <div class="set" style="display:block"><label for="tempRange"><b>LM35 temperature</b></label><div style="display:flex;gap:12px;align-items:center"><input type="range" id="tempRange" min="0" max="100" value="${M.temp}"><span class="val" id="tempRangeV"></span></div></div>
+    <div class="set"><label for="bounceT"><b>Switch bounce</b><small>Buttons chatter for a few ms, like real ones.</small></label><span class="switch"><input type="checkbox" id="bounceT" ${M.bounce?'checked':''}><span></span></span></div>
+    <div class="set"><label for="soundT"><b>Sound</b><small>Play the buzzer through your speakers.</small></label><span class="switch"><input type="checkbox" id="soundT" ${soundOn?'checked':''}><span></span></span></div>
+    <div class="set"><label><b>Progress</b><small>Clear ticks and completed lessons and labs on this browser.</small></label><button class="btn" id="resetProg">Reset</button></div>`; }
+  $('flyTitle').textContent=t; $('flyBody').innerHTML=h; $('flyBody').scrollTop=0;
+  if(k==='lessons') $('flyBody').querySelectorAll('[data-i]').forEach(b=>b.onclick=()=>{ closeFly(); go(+b.dataset.i); });
+  if(k==='labs') $('flyBody').querySelectorAll('[data-l]').forEach(b=>b.onclick=()=>{ closeFly(); goLab(+b.dataset.l); });
+  if(k==='board') $('flyBody').querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>{ const pk=b.dataset.p; closeFly(); hlOn=pk; highlight(pk,true); clearTimeout(hlT); hlT=setTimeout(()=>{ hlOn=null; highlight(pk,false); },2500); if(compact()) stage.scrollIntoView({behavior:'smooth',block:'center'}); });
+  if(k==='settings'){
+    $('flyBody').querySelectorAll('[data-jp]').forEach(b=>b.onclick=()=>setJumper(b.dataset.jp, b.dataset.v));
+    $('bounceT').onchange=e=>M.bounce=e.target.checked;
+    $('soundT').onchange=e=>{ soundOn=e.target.checked; store.set('picl-sound',soundOn?'1':'0'); if(soundOn) audio(); };
+    $('potRange').oninput=e=>setAnalog('pot',+e.target.value); $('tempRange').oninput=e=>setAnalog('temp',+e.target.value); drawAnalog();
+    $('resetProg').onclick=()=>{ done.clear(); labDone.clear(); store.set('picl-done','[]'); store.set('picl-labdone','[]'); LESSONS.forEach(l=>{ store.set('picl-tasks-'+l.id,''); store.set('picl-atasks-'+l.id,''); }); LABS.forEach(l=>l.parts.forEach((_,i)=>store.set(`picl-labchk-${l.id}-${i}`,''))); renderProgress(); renderStrip(); renderInfo(); };
+  }
+}
+
+/* ---------- loading lessons and labs ---------- */
+function setEmbedTitle(){ $('embedTitle').textContent = isLab() ? `${curLab().num} · ${curLab().title.split(':')[0]}${labDone.has(curLab().id)?' · ✓ complete':''}` : `Lesson ${cur+1} · ${LESSONS[cur].title}`; if(embed) document.title = $('embedTitle').textContent + ' · PTK40A'; }
+function go(i){ if(i<0||i>=LESSONS.length) return; location.hash = LESSONS[i].id; }
+function goLab(i){ if(i<0||i>=LABS.length) return; location.hash = LABS[i].id; }
+function applyJumpers(jp){ if(jp.jp10) M.jp10=jp.jp10; if(jp.motor) M.motorSel=jp.motor; if(jp.an) M.anSel=jp.an; drawJumpers(); }
+function applyLang(){
+  lang = isLab() ? curPart().lang : prefLang;
+  document.querySelectorAll('#langSeg button').forEach(b=>b.setAttribute('aria-checked', b.dataset.lang===lang?'true':'false'));
+  $('langSeg').hidden = isLab(); $('progSel').hidden = !isLab();
+  if(isLab()) $('progSel').innerHTML = curLab().parts.map((p,i)=>`<option value="${i}" ${i===partI?'selected':''}>${p.name}</option>`).join('');
+  $('fname').textContent = isLab() ? `${curPart().file} · ${lang==='asm'?'pic-as':'XC8'}` : (lang==='asm' ? 'main.S · pic-as' : 'main.c · XC8');
+  right.classList.toggle('asm', lang==='asm');
+  $('pauseBtn').hidden = lang!=='asm'; $('stepBtn').hidden = true; $('regs').hidden = lang!=='asm';
+  src.setAttribute('aria-label', lang==='asm' ? 'Assembly source code' : 'C source code');
+}
+async function selectPart(i, focus, fromStep){ if(!isLab()) return; partI=i; if(!fromStep){ stepI=i+1; store.set('picl-labstep-'+curLab().id, String(stepI)); } applyLang(); applyJumpers({jp10:'buzzer', ...curPart().jp}); renderInfo(); await loadCode(false);
+  if(focus && compact()) document.querySelector('.code').scrollIntoView({behavior:'smooth',block:'start'}); }
+$('progSel').onchange=e=>selectPart(+e.target.value);
+let first=true, embed=false;
+async function load(){
+  let id=location.hash.slice(1);
+  if(/^embed-/.test(id)){ id=id.slice(6); if(!embed){ embed=true; $('app').classList.add('embed'); } }
+  if(embed && first===false && !LABS.some(l=>l.id===id) && !LESSONS.some(l=>l.id===id)) return;
+  const before = mode+':'+(isLab()?labI:cur);
+  const li=LABS.findIndex(l=>l.id===id), i=LESSONS.findIndex(l=>l.id===id);
+  if(li>=0){ if(mode!=='lab'||labI!==li){ stepI=Math.min(+(store.get('picl-labstep-'+LABS[li].id)||0), LABS[li].parts.length+1); partI=Math.max(0,Math.min(LABS[li].parts.length-1, stepI-1)); } mode='lab'; labI=li; }
+  else { mode='lesson'; if(i>=0) cur=i; else if(first) cur=0; }
+  const changed = first || before !== mode+':'+(isLab()?labI:cur);
+  if(changed) tab = (embed && isLab()) ? 'tasks' : first ? tab : (isLab() ? 'tasks' : 'overview');
+  applyLang(); renderTrack(); renderInfo(); renderStrip(); renderProgress(); renderCallouts();
+  setEmbedTitle();
+  if(changed){ applyJumpers(isLab()? {jp10:'buzzer', ...curPart().jp} : { jp10:'buzzer', an:'pot' }); await loadCode(!isLab() && (!compact() || !!id)); }
+  first=false;
+}
+window.addEventListener('hashchange',load);
+renderNav(); M.bounce=true;
+load();
+}
+</script>
+
+</body>
+</html>

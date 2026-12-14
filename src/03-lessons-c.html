@@ -1,0 +1,123 @@
+<script>
+/* ---------- lessons updated for the real PTK40A wiring ---------- */
+{
+const L = LESSONS;
+const fixLcd = s => s.replace(/LATEbits\.LATE0/g, 'LATAbits.LATA2').replace(/LATEbits\.LATE1/g, 'LATAbits.LATA3')
+  .replace('TRISD = 0x00;  TRISE = 0x00;', 'TRISD = 0x00;  TRISAbits.TRISA2 = 0;  TRISAbits.TRISA3 = 0;\n    TRISAbits.TRISA1 = 0;  LATAbits.LATA1 = 1;   // RA1 switches the backlight on');
+L[0].body = L[0].body.replace(/<h3>What is wired to what<\/h3>[\s\S]*?<\/table>/, `<h3>What is wired to what on the PTK40A</h3>
+<table class="t"><tr><th>Pins</th><th>Connected to</th></tr>
+<tr><td>RD0–RD7</td><td>8 LEDs (active high); also the LCD data bus, the BCD inputs of the 7-segment decoders (RD0–RD3) and the keypad rows (RD4–RD7)</td></tr>
+<tr><td>RB0–RB2</td><td>Push buttons SW1–SW3, active low with 10k pull-ups (pressed = 0); shared with keypad columns KC1–KC3</td></tr>
+<tr><td>RB0–RB3</td><td>4×4 keypad columns KC1–KC4</td></tr>
+<tr><td>RE0, RE1</td><td>Latch enables of the two CD4511 7-segment decoders (low = follow RD0–RD3)</td></tr>
+<tr><td>RA2, RA3, RA1</td><td>LCD RS, LCD E, LCD backlight</td></tr>
+<tr><td>RC2</td><td>Active buzzer or PWM / motor enable, chosen with jumper JP10</td></tr>
+<tr><td>RB4–RB7</td><td>L293D inputs: stepper coils, or DC motor IN1 / IN2 on RB4 / RB5</td></tr>
+<tr><td>RA4 / T0CKI</td><td>Encoder IR sensor on the DC motor's slotted disc</td></tr>
+<tr><td>RA0 / AN0</td><td>Potentiometer, LM35 temperature sensor or external input (jumper)</td></tr>
+<tr><td>RC6, RC7</td><td>UART TX / RX → serial monitor</td></tr>
+<tr><td>RA1–RA3, RA5, RB4–RB7, RC2, RE0–RE2</td><td>Small indicator LEDs next to each pin</td></tr></table>`);
+L[3].tasks[2] = 'Light RD7 while SW3 (RB2) is held.';
+
+L[5] = { id: 'seven-seg-bcd', title: '7-segment display', goal: 'Show digits 0–9 through the CD4511 BCD decoder.',
+  body: `<p>The PTK40A does not drive the segments directly. Each digit has a <b>CD4511</b> BCD-to-7-segment decoder: you send the digit as a 4-bit binary number on <b>RD0–RD3</b> and the chip lights the right segments. Codes 10–15 blank the display.</p>
+<table class="t"><tr><th>Pin</th><th>Job</th></tr>
+<tr><td>RD0–RD3</td><td>BCD digit, shared by both decoders</td></tr>
+<tr><td>RE0</td><td>Latch enable (LE) of the <b>left</b> digit</td></tr>
+<tr><td>RE1</td><td>Latch enable of the <b>right</b> digit</td></tr></table>
+<p>LE <b>low</b>: the digit follows RD0–RD3. LE <b>high</b>: the digit holds (latches) the last value, whatever RD0–RD3 do next. A 10k pull-up keeps LE high until your program drives it.</p>
+<pre class="snip">LATD = 7;               // BCD 0111 on RD0-RD3
+LATEbits.LATE1 = 0;     // right digit follows: shows 7
+LATEbits.LATE1 = 1;     // and holds 7 from now on</pre>
+<p>Because the decoder latches, you never need to refresh the display. The PORTD LEDs show the same BCD bits.</p>`,
+  tasks: ['Count down from 9 to 0.', 'Show the count on the left digit (RE0) instead.', 'Write LATD = 12 and pulse the latch. What does the CD4511 show for codes 10–15?'],
+  code: HDR + `
+void main(void) {
+    unsigned char n = 0;
+    ADCON1 = 0x0F;              // all pins digital
+    TRISD = 0x00;               // RD0-RD3: BCD code for the CD4511
+    TRISE = 0x00;               // RE0, RE1: latch enables
+    LATEbits.LATE0 = 1;         // left digit: hold
+
+    while (1) {
+        LATD = n;               // BCD digit on RD0-RD3
+        LATEbits.LATE1 = 0;     // right digit follows RD0-RD3
+        LATEbits.LATE1 = 1;     // ... and keeps showing n
+        __delay_ms(700);
+        n++;
+        if (n > 9) n = 0;
+    }
+}
+` };
+L[6] = { id: 'two-digit', title: 'Two-digit counter', goal: 'Show 00–99 on both digits using the two latches.',
+  body: `<p>Both decoders read the same RD0–RD3 lines, but each has its own latch enable. To show two different digits, put the tens on RD0–RD3 and pulse <b>RE0</b>, then put the units on RD0–RD3 and pulse <b>RE1</b>. Each digit keeps its own value.</p>
+<p>Split a number into digits with integer division and remainder:</p>
+<pre class="snip">value / 10   // 47 → 4  (tens)
+value % 10   // 47 → 7  (units)</pre>
+<p>Boards without decoder latches have to <b>multiplex</b>: light one digit at a time, fast, so your eye blends them. The CD4511 latches do that job in hardware, so the display stays steady while your program does other work.</p>`,
+  tasks: ['Count down from 99 to 00.', 'Make SW1 add one and SW2 subtract one.', 'Blank the tens digit for numbers below 10 (send code 15 to the left digit).'],
+  code: HDR + `
+#define LE_TENS   LATEbits.LATE0
+#define LE_UNITS  LATEbits.LATE1
+
+void show(unsigned char value) {
+    LATD = value / 10;            // tens in BCD
+    LE_TENS = 0;   LE_TENS = 1;   // pulse: left digit latches it
+    LATD = value % 10;            // units
+    LE_UNITS = 0;  LE_UNITS = 1;  // pulse: right digit latches it
+}
+
+void main(void) {
+    unsigned char count = 0;
+    ADCON1 = 0x0F;
+    TRISD = 0x00;
+    TRISE = 0x00;
+    LE_TENS = 1;  LE_UNITS = 1;   // both digits hold
+
+    while (1) {
+        show(count);
+        __delay_ms(250);
+        count++;
+        if (count > 99) count = 0;
+    }
+}
+` };
+L[7] = { id: 'buzzer-beep', title: 'Sound the buzzer', goal: 'Make beep patterns with the active buzzer on RC2.',
+  body: `<p>The PTK40A buzzer is an <b>active</b> buzzer: it has its own oscillator and sounds whenever RC2 is high (5&nbsp;V). Your program only decides <b>when</b> and <b>how long</b>.</p>
+<p>RC2 is shared: jumper <b>JP10</b> connects it either to the buzzer or to the PWM / motor-driver enable. Set JP10 to <b>BUZZER</b> for this lesson (click the jumper on the board).</p>
+<pre class="snip">LATCbits.LATC2 = 1;   // buzzer on
+__delay_ms(100);
+LATCbits.LATC2 = 0;   // buzzer off</pre>
+<p><code>__delay_ms()</code> needs a constant, so <code>beep()</code> waits 1&nbsp;ms in a loop to make a delay of any length.</p>`,
+  tasks: ['Beep SOS in Morse code: · · · — — — · · ·', 'Beep once each time SW1 is pressed.', 'Beep the number of times shown on the 7-segment display.'],
+  code: HDR + `
+#define BUZZER  LATCbits.LATC2
+
+void wait_ms(unsigned int ms) {      // a delay of any length
+    while (ms--) __delay_ms(1);
+}
+
+void beep(unsigned int ms) {
+    BUZZER = 1;
+    wait_ms(ms);
+    BUZZER = 0;
+}
+
+void main(void) {
+    TRISCbits.TRISC2 = 0;            // RC2 output (JP10 = BUZZER)
+    while (1) {
+        beep(100);  wait_ms(100);
+        beep(100);  wait_ms(100);
+        beep(500);  wait_ms(1200);   // short, short, long
+    }
+}
+` };
+L[8].tasks[1] = 'Set the AN0 jumper to LM35 (on the board or in Settings) and show the temperature: the LM35 gives 10 mV per °C.';
+L[8].body = L[8].body.replace('<p>Drag the blue', '<p>On the PTK40A, AN0 is shared by the potentiometer, the LM35 temperature sensor and an external input; a jumper picks which one. Keep it on <b>POT</b> here.</p><p>Drag the blue');
+L[11] = { ...L[11], id: 'lcd-16x2', code: fixLcd(L[11].code),
+  body: L[11].body.replace('Put the byte on RD0–RD7 and pulse E: the LCD reads the bus on the falling edge.', 'Put the byte on RD0–RD7 and pulse E: the LCD reads the bus on the falling edge. On the PTK40A, <b>RS = RA2</b>, <b>E = RA3</b>, R/W is tied to ground and RA1 switches the backlight. Lab 4 does the same job with the <code>lcd.h</code> library.') };
+L[12] = { ...L[12], id: 'uart-printf', code: L[12].code.replace('ADCON1 = 0x0D;             // AN0 and AN1 analog', 'ADCON1 = 0x0E;             // AN0 analog').replace(/   light = %u\\r\\n", value, mv, read_adc\(1\)\)/, '\\r\\n", value, mv)'),
+  tasks: ['Print the voltage with two decimals, e.g. "2.47 V".', 'Print a message only when the reading changes.', 'Read a character with RCREG and echo it back (type in the box under the serial monitor).'] };
+L[13] = { ...L[13], id: 'voltmeter-lcd', code: fixLcd(L[13].code).replace('// AN0 analog; RE0/RE1 digital for the LCD', '// AN0 analog; RA2/RA3 digital for the LCD') };
+}
+</script>

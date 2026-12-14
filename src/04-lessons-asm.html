@@ -1,0 +1,835 @@
+<script>
+/* ---------- Assembly (pic-as) versions of the lessons ---------- */
+const A_HDR = (n, title, extra) => `; Lesson ${n}: ${title}
+; PIC18F4550 at 20 MHz · pic-as assembler (MPLAB X): save as main.S
+; Linker option: -presetVec=0h${extra || ''}   (see the MPLAB X tab)
+
+    PROCESSOR 18F4550
+    #include <xc.inc>
+
+    CONFIG  FOSC = HS           ; 20 MHz crystal
+    CONFIG  WDT = OFF           ; no watchdog
+    CONFIG  LVP = OFF
+    CONFIG  PBADEN = OFF        ; RB0-RB4 start as digital pins
+`;
+const A_DVARS = `dly_ms:     DS 1            ; used by the delay routines
+dly_mid:    DS 1
+dly_in:     DS 1`;
+const A_RESET = `    PSECT resetVec, class=CODE, reloc=2
+resetVec:
+    goto    main                ; first instruction after reset`;
+const A_DELAY = `; ---- delays for a 20 MHz clock: 1 instruction cycle = 0.2 us ----
+delay_ms:                       ; wait W milliseconds (W = 1 to 255)
+    movwf   dly_ms, c
+dms_1ms:
+    movlw   5
+    movwf   dly_mid, c
+dms_200us:
+    movlw   250
+    movwf   dly_in, c
+dms_loop:                       ; 4 cycles x 250 = 1000 cycles = 200 us
+    nop
+    decfsz  dly_in, f, c
+    bra     dms_loop
+    decfsz  dly_mid, f, c       ; 5 x 200 us = 1 ms
+    bra     dms_200us
+    decfsz  dly_ms, f, c
+    bra     dms_1ms
+    return
+
+delay_x10us:                    ; wait W x 10 us (W = 1 to 255)
+    movwf   dly_mid, c
+dus_unit:                       ; 50 cycles = 10 us per unit
+    nop
+    movlw   15
+    movwf   dly_in, c
+dus_loop:
+    decfsz  dly_in, f, c
+    bra     dus_loop
+    decfsz  dly_mid, f, c
+    bra     dus_unit
+    return`;
+const A_SEG = `get_seg:                        ; W = digit 0-9  ->  W = segment pattern
+    addlw   low(seg_table)      ; TBLPTR = seg_table + digit
+    movwf   TBLPTRL, c
+    movlw   high(seg_table)
+    btfsc   STATUS, 0, c        ; carry out of the low byte? (C = bit 0)
+    addlw   1
+    movwf   TBLPTRH, c
+    clrf    TBLPTRU, c          ; the table is below 64 KB
+    tblrd*                      ; TABLAT = byte at TBLPTR
+    movf    TABLAT, w, c
+    return
+
+seg_table:                      ; common cathode, bit 0 = a ... bit 6 = g
+    DB  0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F`;
+const A_LCD = `; ---- LCD: data on RD0-RD7, RS = RA2, E = RA3 ----
+lcd_cmd:                        ; send the command in W
+    bcf     LATA, 2, c          ; RS = 0: command
+    bra     lcd_write
+lcd_data:                       ; send the character in W
+    bsf     LATA, 2, c          ; RS = 1: character
+lcd_write:
+    movwf   LATD, c             ; byte on RD0-RD7
+    bsf     LATA, 3, c          ; E = 1
+    nop
+    nop
+    nop                         ; keep E high for 0.6 us
+    bcf     LATA, 3, c          ; falling edge of E latches the byte
+    movlw   2
+    call    delay_ms            ; let the LCD finish (clear needs about 1.6 ms)
+    return
+
+lcd_init:
+    clrf    TRISD, c
+    bcf     TRISA, 2, c         ; RS
+    bcf     TRISA, 3, c         ; E
+    bcf     TRISA, 1, c
+    bsf     LATA, 1, c          ; RA1: backlight on
+    movlw   20
+    call    delay_ms            ; LCD power-up time
+    movlw   0x38                ; 8-bit bus, 2 lines, 5x8 font
+    call    lcd_cmd
+    movlw   0x0C                ; display on, cursor off
+    call    lcd_cmd
+    movlw   0x06                ; cursor moves right after each character
+    call    lcd_cmd
+    movlw   0x01                ; clear the screen
+    call    lcd_cmd
+    return
+
+lcd_print:                      ; print the 0-terminated string at TBLPTR
+    tblrd*+                     ; TABLAT = next byte, then TBLPTR + 1
+    movf    TABLAT, w, c
+    btfsc   STATUS, 2, c        ; Z = 1: reached the 0 at the end
+    return
+    call    lcd_data
+    bra     lcd_print`;
+const A_ADC = `read_adc:                       ; W = channel (0-12)  ->  W = top 8 bits of the result
+    movwf   adch, c
+    rlncf   adch, f, c
+    rlncf   adch, w, c          ; W = channel x 4 (CHS sits in bits 5-2)
+    iorlw   00000001B           ; ADON = 1
+    movwf   ADCON0, c
+    movlw   2
+    call    delay_x10us         ; 20 us acquisition time
+    bsf     ADCON0, 1, c        ; GO = 1: start converting
+adc_wait:
+    btfsc   ADCON0, 1, c        ; GO returns to 0 when done
+    bra     adc_wait
+    movf    ADRESH, w, c        ; left-justified: ADRESH = top 8 bits
+    return`;
+const ptr = lab => `    movlw   low(${lab})
+    movwf   TBLPTRL, c
+    movlw   high(${lab})
+    movwf   TBLPTRH, c
+    clrf    TBLPTRU, c`;
+const DEC3 = (fn, out) => `${fn}:                     ; send W (0-255) as three digits, e.g. 042
+    movwf   num, c
+    movlw   '0'
+    movwf   digc, c
+${fn}_100:
+    movlw   100
+    subwf   num, w, c           ; W = num - 100
+    bnc     ${fn}_d1            ; borrow (C = 0): num < 100
+    movwf   num, c
+    incf    digc, f, c
+    bra     ${fn}_100
+${fn}_d1:
+    movf    digc, w, c
+    call    ${out}
+    movlw   '0'
+    movwf   digc, c
+${fn}_10:
+    movlw   10
+    subwf   num, w, c
+    bnc     ${fn}_d2
+    movwf   num, c
+    incf    digc, f, c
+    bra     ${fn}_10
+${fn}_d2:
+    movf    digc, w, c
+    call    ${out}
+    movf    num, w, c
+    addlw   '0'
+    call    ${out}
+    return`;
+const NOTE_DIRECTION = `<p>Each line is one instruction: a <b>mnemonic</b> and its operands. File instructions end with <code>c</code> (the <b>access bank</b>: every SFR and the first 96 bytes of RAM, reachable without setting BSR). Many also take a destination: <code>w</code> sends the result to the working register W, <code>f</code> writes it back to the register.</p>`;
+
+const ASM = [
+{ note: `${NOTE_DIRECTION}
+<table class="t"><tr><th>Instruction</th><th>What it does</th></tr>
+<tr><td><code>clrf TRISD, c</code></td><td>Writes 0 to TRISD: all PORTD pins become outputs</td></tr>
+<tr><td><code>movlw 10100101B</code></td><td>Loads a number (a literal) into W</td></tr>
+<tr><td><code>movwf LATD, c</code></td><td>Copies W into LATD: the LEDs show it</td></tr>
+<tr><td><code>bra loop</code></td><td>Branches (jumps) to the label <code>loop</code></td></tr></table>
+<p>The lines above <code>main</code> are the same in every program: <code>PROCESSOR</code>, <code>#include &lt;xc.inc&gt;</code> for the register names, the <code>CONFIG</code> fuses, and a <code>resetVec</code> section holding <code>goto main</code>, the first instruction the chip runs after reset. Variables live in <code>PSECT udata_acs</code>; code lives in <code>PSECT code</code>.</p>`,
+  tasks: ['Change the pattern so only the four left LEDs light.', 'Write the same pattern in hexadecimal (0x..) instead of binary.', 'Light the LEDs with setf LATD, c, then clear one with bcf LATD, 3, c.'],
+  code: A_HDR(1, 'Meet the PIC18F4550') + `
+${A_RESET}
+
+    PSECT code
+main:
+    clrf    TRISD, c            ; TRISD = 0: all PORTD pins are outputs
+    movlw   10100101B           ; 1 = LED on, 0 = LED off
+    movwf   LATD, c             ; W -> LATD
+loop:
+    bra     loop                ; a microcontroller program never ends
+
+    END     resetVec
+` },
+{ note: `<p><code>bsf</code> (bit set) and <code>bcf</code> (bit clear) change one pin and leave the other seven alone, the assembly version of <code>LATDbits.LATD0 = 1</code>.</p>
+<p>There is no built-in delay: you count instruction cycles. At 20&nbsp;MHz one cycle is 0.2&nbsp;µs. In <code>delay_ms</code> the inner loop (<code>nop</code>, <code>decfsz</code>, <code>bra</code>) takes 4 cycles; 250 passes make 200&nbsp;µs, 5 of those make 1&nbsp;ms, and W sets how many milliseconds. <code>decfsz</code> means “decrement, skip the next instruction if the result is zero”.</p>
+<p><code>call</code> jumps to a subroutine and <code>return</code> comes back. W holds only 8 bits, so 500&nbsp;ms is two calls of 250.</p>`,
+  tasks: ['Blink twice as fast.', 'Blink RD0 and RD7 alternately, like level-crossing lights.', 'Make a heartbeat: two quick flashes, then a long pause.', 'Replace the bsf / bcf pair with one btg LATD, 0, c (bit toggle) per half-period.'],
+  code: A_HDR(2, 'Blink an LED') + `
+    PSECT udata_acs
+${A_DVARS}
+
+${A_RESET}
+
+    PSECT code
+main:
+    bcf     TRISD, 0, c         ; RD0 is an output
+loop:
+    bsf     LATD, 0, c          ; LED on
+    movlw   250
+    call    delay_ms
+    movlw   250
+    call    delay_ms            ; 500 ms
+    bcf     LATD, 0, c          ; LED off
+    movlw   250
+    call    delay_ms
+    movlw   250
+    call    delay_ms
+    bra     loop
+
+${A_DELAY}
+
+    END     resetVec
+` },
+{ note: `<p><code>rlncf pattern, f, c</code> rotates the byte one place left; bit 7 wraps round to bit 0, so the light starts again by itself. <code>rlcf</code> rotates through the carry flag instead, a 9-bit rotate.</p>
+<p><code>movff pattern, LATD</code> copies one register straight to another without going through W.</p>
+<p>Variables are reserved with <code>DS 1</code> (define space, 1 byte) in <code>PSECT udata_acs</code>.</p>`,
+  tasks: ['Run the light the other way with rrncf.', 'Make the light bounce back and forth (test bit 7 and bit 0 with btfsc).', 'Use SW1 to choose the direction (preview of the next lesson).'],
+  code: A_HDR(3, 'Running lights') + `
+    PSECT udata_acs
+${A_DVARS}
+pattern:    DS 1            ; the LED pattern
+
+${A_RESET}
+
+    PSECT code
+main:
+    clrf    TRISD, c
+    movlw   0x01
+    movwf   pattern, c          ; start with RD0
+loop:
+    movff   pattern, LATD       ; show it
+    movlw   150
+    call    delay_ms
+    rlncf   pattern, f, c       ; rotate left: bit 7 wraps to bit 0
+    bra     loop
+
+${A_DELAY}
+
+    END     resetVec
+` },
+{ note: `<p>Assembly has no <code>if</code>. Instead, a test instruction skips the next one:</p>
+<table class="t"><tr><td><code>btfss PORTB, 0, c</code></td><td>Skip the next instruction if RB0 is 1 (released)</td></tr>
+<tr><td><code>btfsc PORTB, 0, c</code></td><td>Skip the next instruction if RB0 is 0 (pressed)</td></tr></table>
+<p>The instruction after the test is usually a <code>bra</code> to another part of the program, which gives you the two branches of an if / else. Read inputs from <code>PORTB</code>, write outputs to <code>LATD</code>.</p>`,
+  tasks: ['Light all eight LEDs while SW2 (RB1) is held.', 'SW1 turns the LED on, SW2 turns it off (it stays put after you let go).', 'Light RD7 while SW3 (RB2) is held.'],
+  code: A_HDR(4, 'Read a push button') + `
+${A_RESET}
+
+    PSECT code
+main:
+    bsf     TRISB, 0, c         ; RB0 input  (SW1)
+    bcf     TRISD, 0, c         ; RD0 output (LED)
+loop:
+    btfss   PORTB, 0, c         ; skip the next line if RB0 = 1 (released)
+    bra     pressed
+    bcf     LATD, 0, c          ; released: LED off
+    bra     loop
+pressed:
+    bsf     LATD, 0, c          ; pressed (RB0 = 0): LED on
+    bra     loop
+
+    END     resetVec
+` },
+{ note: `<p>The same three-step debounce as the C version: see the pin go low, wait 20&nbsp;ms, check it is still low, count, then wait for the release.</p>
+<p><code>incf count, f, c</code> adds one; at 255 it rolls over to 0 and sets the Z flag. <code>setf TRISB, c</code> writes 0xFF, making all of PORTB inputs.</p>
+<p>Waiting for the release is a two-line loop: <code>btfss</code> skips the <code>bra</code> once the pin returns to 1.</p>`,
+  tasks: ['Delete the 20 ms delay and the second test. Press SW1 a few times and see what goes wrong.', 'Add SW3 (RB2) to count down with decf.', 'Stop the count at 15: compare with movlw 15 and cpfseq count, c.'],
+  code: A_HDR(5, 'Debounced counter') + `
+    PSECT udata_acs
+${A_DVARS}
+count:      DS 1
+
+${A_RESET}
+
+    PSECT code
+main:
+    setf    TRISB, c            ; PORTB inputs
+    clrf    TRISD, c            ; PORTD outputs
+    clrf    count, c
+    clrf    LATD, c
+loop:
+    btfsc   PORTB, 0, c         ; SW1 pressed? (RB0 = 0)
+    bra     check_sw2
+    movlw   20
+    call    delay_ms            ; wait out the bounce
+    btfsc   PORTB, 0, c         ; still pressed: a real press
+    bra     check_sw2
+    incf    count, f, c
+    movff   count, LATD         ; show the count in binary
+wait_release:
+    btfss   PORTB, 0, c         ; loop until RB0 = 1 again
+    bra     wait_release
+check_sw2:
+    btfsc   PORTB, 1, c         ; SW2 clears
+    bra     loop
+    clrf    count, c
+    clrf    LATD, c
+    bra     loop
+
+${A_DELAY}
+
+    END     resetVec
+` },
+{ note: `<p>The CD4511 decoder does the segment work, so the program only sends a 4-bit number. <code>movff digit, LATD</code> puts it on RD0–RD3; pulsing RE1 low then high (<code>bcf</code>, <code>bsf</code>) makes the right digit take it and hold it.</p>
+<p><code>cpfslt digit, c</code> compares the register with W and skips the next instruction if it is less: “if digit &lt; 10, don't clear it”.</p>
+<p>On a board without a decoder you would keep the ten segment patterns in a table (<code>DB</code>) and read them with <code>tblrd*</code>; Lesson 12 uses the same trick for text.</p>`,
+  tasks: ['Count down from 9 to 0 (decf, then test for 0xFF).', 'Show the count on the left digit (pulse RE0 instead of RE1).', 'Send code 12 and pulse the latch. What does the CD4511 show for codes 10–15?'],
+  code: A_HDR(6, '7-segment display (CD4511)') + `
+    PSECT udata_acs
+${A_DVARS}
+digit:      DS 1
+
+${A_RESET}
+
+    PSECT code
+main:
+    movlw   0x0F
+    movwf   ADCON1, c           ; all pins digital
+    clrf    TRISD, c            ; RD0-RD3: BCD for the CD4511
+    clrf    TRISE, c            ; RE0, RE1: latch enables
+    bsf     LATE, 0, c          ; left digit holds
+    clrf    digit, c
+loop:
+    movff   digit, LATD         ; BCD digit on RD0-RD3
+    bcf     LATE, 1, c          ; right digit follows RD0-RD3
+    bsf     LATE, 1, c          ; ... and holds it
+    movlw   250
+    call    delay_ms
+    movlw   250
+    call    delay_ms
+    movlw   200
+    call    delay_ms            ; 700 ms
+    incf    digit, f, c
+    movlw   10
+    cpfslt  digit, c            ; skip the next line if digit < 10
+    clrf    digit, c
+    bra     loop
+
+${A_DELAY}
+
+    END     resetVec
+` },
+{ note: `<p>The PIC18 has no divide instruction, so <code>show</code> splits the number by <b>repeated subtraction</b>: take 10 away until it would go negative, counting how many times.</p>
+<p><code>subwf units, w, c</code> works out units − W. The carry flag is the clue: <b>C = 1 means no borrow</b> (the result is 0 or more), C = 0 means it went below zero. <code>bnc</code> (branch if no carry) leaves the loop at that point.</p>
+<p>Then each digit goes out on RD0–RD3 with its own latch pulse: RE0 for the tens, RE1 for the units.</p>`,
+  tasks: ['Count down from 99 to 00.', 'Make SW1 add one and SW2 subtract one.', 'Blank the tens digit below 10 (send 15 to the left digit).'],
+  code: A_HDR(7, 'Two-digit counter') + `
+    PSECT udata_acs
+${A_DVARS}
+count:      DS 1            ; 0-99
+tens:       DS 1
+units:      DS 1
+
+${A_RESET}
+
+    PSECT code
+main:
+    movlw   0x0F
+    movwf   ADCON1, c
+    clrf    TRISD, c
+    clrf    TRISE, c
+    bsf     LATE, 0, c          ; both digits hold
+    bsf     LATE, 1, c
+    clrf    count, c
+loop:
+    call    show
+    movlw   250
+    call    delay_ms
+    incf    count, f, c
+    movlw   100
+    cpfslt  count, c            ; skip if count < 100
+    clrf    count, c
+    bra     loop
+
+show:                           ; split count into tens and units, latch each digit
+    movff   count, units
+    clrf    tens, c
+div10:
+    movlw   10
+    subwf   units, w, c         ; W = units - 10
+    bnc     div_done            ; borrow: units < 10
+    movwf   units, c
+    incf    tens, f, c
+    bra     div10
+div_done:
+    movff   tens, LATD          ; tens on RD0-RD3
+    bcf     LATE, 0, c          ; pulse RE0: left digit latches
+    bsf     LATE, 0, c
+    movff   units, LATD         ; units on RD0-RD3
+    bcf     LATE, 1, c          ; pulse RE1: right digit latches
+    bsf     LATE, 1, c
+    return
+
+${A_DELAY}
+
+    END     resetVec
+` },
+{ note: `<p>The buzzer is <b>active</b>: <code>bsf LATC, 2, c</code> starts the sound and <code>bcf LATC, 2, c</code> stops it. Jumper JP10 must be on <b>BUZZER</b>, because RC2 is also the PWM / motor enable pin.</p>
+<p><code>beep_ms</code> takes the length in W, so the same routine makes short and long beeps. Long pauses chain several <code>delay_ms</code> calls, since W holds at most 255.</p>`,
+  tasks: ['Beep SOS in Morse code.', 'Beep once each time SW1 is pressed.', 'Make an alarm: beep while SW2 is held.'],
+  code: A_HDR(8, 'Sound the buzzer') + `
+    PSECT udata_acs
+${A_DVARS}
+blen:       DS 1
+
+${A_RESET}
+
+    PSECT code
+main:
+    bcf     TRISC, 2, c         ; RC2 output (JP10 = BUZZER)
+loop:
+    movlw   100
+    call    beep_ms             ; short
+    movlw   100
+    call    delay_ms
+    movlw   100
+    call    beep_ms             ; short
+    movlw   100
+    call    delay_ms
+    movlw   250
+    call    beep_ms
+    movlw   250
+    call    beep_ms             ; long (500 ms)
+    movlw   250
+    call    delay_ms
+    movlw   250
+    call    delay_ms
+    movlw   250
+    call    delay_ms
+    movlw   250
+    call    delay_ms            ; 1 s pause
+    bra     loop
+
+beep_ms:                        ; buzzer on for W milliseconds
+    movwf   blen, c
+    bsf     LATC, 2, c          ; buzzer on
+    movf    blen, w, c
+    call    delay_ms
+    bcf     LATC, 2, c          ; buzzer off
+    return
+
+${A_DELAY}
+
+    END     resetVec
+` },
+{ note: `<p>The same three registers as in C, written as whole bytes:</p>
+<table class="t"><tr><td><code>ADCON1 = 0x0E</code></td><td>Only AN0 analog</td></tr>
+<tr><td><code>ADCON2 = 00101110B</code></td><td><b>Left</b>-justified (ADFM = 0), 12 TAD, Fosc/64</td></tr>
+<tr><td><code>ADCON0 = 00000001B</code></td><td>Channel AN0, ADON = 1</td></tr></table>
+<p>Left-justified puts the top 8 bits of the 10-bit result in <code>ADRESH</code>, so one byte gives 0–255, which is much easier in 8-bit assembly.</p>
+<p>The bar graph subtracts 28 again and again; each time it does not go negative, <code>rlcf</code> shifts the carry (which is 1) into <code>bar</code>, adding one more lit LED.</p>`,
+  tasks: ['Show the raw reading in binary: movff ADRESH, LATD.', 'Read AN1 (the light sensor): set ADCON1 to 0x0D and the channel bits to 1.', 'Beep when the reading goes above 230.'],
+  code: A_HDR(9, 'Read the potentiometer (ADC)') + `
+    PSECT udata_acs
+${A_DVARS}
+value:      DS 1            ; ADC reading, 0-255
+bar:        DS 1
+
+${A_RESET}
+
+    PSECT code
+main:
+    bsf     TRISA, 0, c         ; RA0 / AN0 input
+    clrf    TRISD, c
+    movlw   0x0E
+    movwf   ADCON1, c           ; AN0 analog, everything else digital
+    movlw   00101110B
+    movwf   ADCON2, c           ; left-justified, 12 TAD, Fosc/64
+    movlw   00000001B
+    movwf   ADCON0, c           ; channel AN0, ADON = 1
+loop:
+    movlw   2
+    call    delay_x10us         ; 20 us acquisition time
+    bsf     ADCON0, 1, c        ; GO = 1: start the conversion
+wait_adc:
+    btfsc   ADCON0, 1, c        ; GO returns to 0 when done
+    bra     wait_adc
+    movff   ADRESH, value       ; top 8 bits: 0-255
+    clrf    bar, c
+make_bar:
+    movlw   28
+    subwf   value, f, c         ; value = value - 28
+    bnc     show_bar            ; went below zero: finished
+    rlcf    bar, f, c           ; C is 1 here: shift one more 1 into the bar
+    bra     make_bar
+show_bar:
+    movff   bar, LATD
+    movlw   50
+    call    delay_ms
+    bra     loop
+
+${A_DELAY}
+
+    END     resetVec
+` },
+{ note: `<p>Identical register settings to the C version; only the syntax changes. <code>T0CON = 00000110B</code> selects 16-bit mode, the instruction clock and a 1:128 prescaler, with the timer off.</p>
+<p>Write <code>TMR0H</code> first, then <code>TMR0L</code>: the high byte is buffered and loaded together with the low byte.</p>
+<p><code>comf LATD, f, c</code> inverts every bit of LATD, swapping the lit and dark halves. While <code>delay_1s</code> waits on <code>TMR0IF</code>, the timer does the counting, so the delay no longer depends on how many instructions you write.</p>`,
+  tasks: ['Change the preload for a 0.5 s blink.', 'Use prescaler 1:256 (T0PS = 111) and recalculate the preload for 1 s.', 'Count seconds on the 7-segment display (reuse get_seg from lesson 6).'],
+  code: A_HDR(10, 'Accurate delays with Timer0') + `
+${A_RESET}
+
+    PSECT code
+main:
+    clrf    TRISD, c
+    movlw   0x0F
+    movwf   LATD, c
+    movlw   00000110B           ; T0CON: off, 16-bit, Fosc/4, prescaler 1:128
+    movwf   T0CON, c
+loop:
+    comf    LATD, f, c          ; swap the two halves
+    call    delay_1s
+    bra     loop
+
+delay_1s:
+    movlw   0x67
+    movwf   TMR0H, c            ; preload 0x676A, high byte first
+    movlw   0x6A
+    movwf   TMR0L, c
+    bcf     INTCON, 2, c        ; TMR0IF = 0
+    bsf     T0CON, 7, c         ; TMR0ON = 1
+wait_t0:
+    btfss   INTCON, 2, c        ; wait for the overflow flag
+    bra     wait_t0
+    bcf     T0CON, 7, c         ; timer off
+    return
+
+    END     resetVec
+` },
+{ note: `<p>On an interrupt the PIC18 saves the return address and jumps to <b>address 0x0008</b>. The <code>intVec</code> section holds that code; the linker places it with <code>-pintVec=08h</code> (see the MPLAB X tab).</p>
+<p>The hardware also copies W, STATUS and BSR into shadow registers. <code>retfie f</code> (fast) puts them back as it returns and turns GIE on again, so main never notices it was interrupted.</p>
+<p>INTCON bits used here: bit 7 GIE, bit 4 INT0IE, bit 1 INT0IF. INTCON2 bit 6 is INTEDG0. As in C, <b>clear the flag</b> before returning, or the interrupt fires again straight away.</p>`,
+  tasks: ['Press SW1 quickly several times. Sometimes RD7 toggles twice: that is bounce. Fix it.', 'Use INT1 (SW2 on RB1): INTCON3 bit 3 INT1IE, bit 0 INT1IF, INTCON2 bit 5 INTEDG1.', 'Comment out the bcf INTCON, 1, c line and see what happens.'],
+  code: A_HDR(11, 'External interrupt (INT0)', ' -pintVec=08h') + `
+    PSECT udata_acs
+${A_DVARS}
+pat:        DS 1            ; the walking LED on RD0-RD3
+
+${A_RESET}
+
+    PSECT intVec, class=CODE, reloc=2
+intVec:                         ; the CPU jumps here (0x0008) on an interrupt
+    btfss   INTCON, 1, c        ; INT0IF set? (was it INT0?)
+    retfie  f
+    btg     LATD, 7, c          ; toggle RD7 straight away
+    bcf     INTCON, 1, c        ; clear INT0IF, or it fires again forever
+    retfie  f                   ; return, restoring W, STATUS and BSR
+
+    PSECT code
+main:
+    clrf    TRISD, c
+    clrf    LATD, c
+    bsf     TRISB, 0, c         ; RB0 / INT0 input
+    bcf     INTCON2, 6, c       ; INTEDG0 = 0: falling edge (the press)
+    bcf     INTCON, 1, c        ; INT0IF = 0
+    bsf     INTCON, 4, c        ; INT0IE = 1: enable INT0
+    bsf     INTCON, 7, c        ; GIE = 1: interrupts on
+    movlw   0x01
+    movwf   pat, c
+loop:                           ; busy work: one LED walks along RD0-RD3
+    movf    LATD, w, c
+    andlw   0xF0                ; keep RD4-RD7 (RD7 belongs to the ISR)
+    iorwf   pat, w, c
+    movwf   LATD, c
+    rlncf   pat, f, c
+    btfss   pat, 4, c           ; moved past RD3?
+    bra     pause
+    movlw   0x01
+    movwf   pat, c
+pause:
+    movlw   200
+    call    delay_ms
+    movlw   200
+    call    delay_ms            ; 400 ms
+    bra     loop
+
+${A_DELAY}
+
+    END     resetVec
+` },
+{ note: `<p>The LCD routines follow the same steps as the C functions: put the byte on PORTD, set RS, pulse E. <code>lcd_cmd</code> and <code>lcd_data</code> share one tail, <code>lcd_write</code>.</p>
+<p>Text is stored in program memory with <code>DB 'Hello, UNITEN!', 0</code>. Load its address into <code>TBLPTR</code> (5 lines with <code>low()</code> and <code>high()</code>), then <code>lcd_print</code> reads one character at a time with <code>tblrd*+</code> until it reaches the 0.</p>
+<p><code>print_dec3</code> turns a byte into three ASCII digits by repeated subtraction of 100 and 10; adding <code>'0'</code> turns a value 0–9 into its character.</p>`,
+  tasks: ['Print your name on row 0 and your student ID on row 1.', 'Scroll a message across the top row (command 0x18 shifts the display left).', 'Show which buttons are held, e.g. "SW: 1 _ 3 _".'],
+  code: A_HDR(12, '16x2 character LCD') + `
+    PSECT udata_acs
+${A_DVARS}
+n:          DS 1            ; the counter, 0-255
+num:        DS 1            ; used by print_dec3
+digc:       DS 1
+
+${A_RESET}
+
+    PSECT code
+main:
+    movlw   0x0F
+    movwf   ADCON1, c           ; all pins digital (RA2, RA3 drive the LCD)
+    call    lcd_init
+    movlw   0x80                ; row 0, column 0
+    call    lcd_cmd
+${ptr('msg_hello')}
+    call    lcd_print
+    clrf    n, c
+loop:
+    movlw   0xC0                ; row 1, column 0
+    call    lcd_cmd
+${ptr('msg_count')}
+    call    lcd_print
+    movf    n, w, c
+    call    print_dec3
+    incf    n, f, c             ; 0-255, then wraps to 0
+    movlw   250
+    call    delay_ms
+    bra     loop
+
+${DEC3('print_dec3', 'lcd_data')}
+
+${A_LCD}
+
+${A_DELAY}
+
+msg_hello:  DB  'Hello, UNITEN!', 0
+msg_count:  DB  'Count: ', 0
+    ALIGN   2
+
+    END     resetVec
+` },
+{ note: `<p>The UART set-up is three register writes: <code>SPBRG = 129</code> for 9600 baud, <code>TXSTA = 00100100B</code> (TXEN = 1, BRGH = 1, SYNC = 0) and <code>RCSTA = 10000000B</code> (SPEN = 1).</p>
+<p><code>uart_tx</code> waits until <code>TRMT</code> (TXSTA bit 1) shows the shift register is empty, then writes W to <code>TXREG</code>. Strings use the same <code>DB</code> and <code>tblrd*+</code> method as the LCD. A new line is the two bytes 13 and 10 (CR, LF).</p>
+<p>This version prints the 8-bit reading (0–255); the C version prints the full 10 bits and the millivolts. Typing in the box under the serial monitor sends bytes to RX: they arrive in <code>RCREG</code> and set <code>RCIF</code> (PIR1 bit 5).</p>`,
+  tasks: ['Print the voltage in tenths, e.g. "2.4 V" (divide by 51 for whole volts).', 'Print a line only when the reading changes (keep the last value and compare with cpfseq).', 'Print "SW1 pressed" each time SW1 is pressed.'],
+  code: A_HDR(13, 'Serial port (UART)') + `
+    PSECT udata_acs
+${A_DVARS}
+adch:       DS 1
+num:        DS 1
+digc:       DS 1
+
+${A_RESET}
+
+    PSECT code
+main:
+    call    uart_init
+    movlw   0x0E
+    movwf   ADCON1, c           ; AN0 analog
+    movlw   00101110B
+    movwf   ADCON2, c           ; left-justified, 12 TAD, Fosc/64
+${ptr('msg_ready')}
+    call    uart_print
+loop:
+${ptr('msg_an0')}
+    call    uart_print
+    movlw   0
+    call    read_adc            ; W = AN0, 0-255
+    call    uart_dec3
+    movlw   13                  ; CR
+    call    uart_tx
+    movlw   10                  ; LF
+    call    uart_tx
+    movlw   250
+    call    delay_ms
+    movlw   250
+    call    delay_ms
+    bra     loop
+
+uart_init:
+    bcf     TRISC, 6, c         ; TX output
+    bsf     TRISC, 7, c         ; RX input
+    movlw   129
+    movwf   SPBRG, c            ; 9600 baud at 20 MHz with BRGH = 1
+    movlw   00100100B           ; TXSTA: TXEN = 1, BRGH = 1, SYNC = 0
+    movwf   TXSTA, c
+    movlw   10000000B           ; RCSTA: SPEN = 1 (serial port on)
+    movwf   RCSTA, c
+    return
+
+uart_tx:                        ; send the byte in W
+    btfss   TXSTA, 1, c         ; TRMT = 1 when the shift register is empty
+    bra     uart_tx
+    movwf   TXREG, c
+    return
+
+uart_print:                     ; send the 0-terminated string at TBLPTR
+    tblrd*+
+    movf    TABLAT, w, c
+    btfsc   STATUS, 2, c        ; Z = 1: end of the string
+    return
+    call    uart_tx
+    bra     uart_print
+
+${DEC3('uart_dec3', 'uart_tx')}
+
+${A_ADC}
+
+${A_DELAY}
+
+msg_ready:  DB  'PIC18F4550 ready', 13, 10, 0
+msg_an0:    DB  'AN0 = ', 0
+    ALIGN   2
+
+    END     resetVec
+` },
+{ note: `<p>Everything comes together, using only 8-bit arithmetic:</p>
+<ol><li>Read AN0 left-justified: 0–255, where 255 counts = 5&nbsp;V, so <b>51 counts = 1&nbsp;V</b>.</li>
+<li>Divide by 51 by repeated subtraction: the quotient is the whole volts, the remainder (0–50) the fraction.</li>
+<li>Hundredths = remainder × 100 / 51. <code>mullw 251</code> multiplies W by 251 into <code>PRODH:PRODL</code>; shifting right by 7 (two <code>rlcf</code>) divides by 128, and 251 / 128 ≈ 100 / 51.</li></ol>
+<p>The bar graph and the alarm (above 229 counts, about 4.5&nbsp;V, tested with <code>cpfsgt</code>) reuse code from earlier lessons.</p>`,
+  tasks: ['Show the reading as a percentage on row 1 (value x 100 / 255).', 'Hold SW1 to freeze the reading (a HOLD button).', 'Keep the minimum and maximum and show them while SW2 is pressed.'],
+  code: A_HDR(14, 'Mini project: digital voltmeter') + `
+    PSECT udata_acs
+${A_DVARS}
+adch:       DS 1
+value:      DS 1            ; ADC reading, 0-255
+volts:      DS 1            ; whole volts, 0-5
+frac:       DS 1            ; remainder after dividing by 51
+hund:       DS 1            ; hundredths of a volt, 0-98
+bar:        DS 1
+cycles:     DS 1
+num:        DS 1
+digc:       DS 1
+
+${A_RESET}
+
+    PSECT code
+main:
+    bcf     TRISC, 2, c         ; buzzer output
+    movlw   0x0E
+    movwf   ADCON1, c           ; AN0 analog; RA2 / RA3 digital for the LCD
+    movlw   00101110B
+    movwf   ADCON2, c           ; left-justified, 12 TAD, Fosc/64
+    call    lcd_init
+    movlw   0x80
+    call    lcd_cmd
+${ptr('msg_title')}
+    call    lcd_print
+
+loop:
+    movlw   0
+    call    read_adc
+    movwf   value, c            ; 0-255
+    movwf   frac, c
+    clrf    volts, c
+div51:                          ; volts = value / 51, frac = what is left
+    movlw   51
+    subwf   frac, w, c
+    bnc     div_done
+    movwf   frac, c
+    incf    volts, f, c
+    bra     div51
+div_done:
+    movf    frac, w, c          ; hundredths = frac x 251 / 128
+    mullw   251                 ; PRODH:PRODL = frac x 251
+    rlcf    PRODL, w, c         ; C = bit 7 of PRODL
+    rlcf    PRODH, w, c         ; W = (frac x 251) >> 7
+    movwf   hund, c
+
+    movlw   0xC0                ; row 1: "V = x.xx V"
+    call    lcd_cmd
+${ptr('msg_v')}
+    call    lcd_print
+    movf    volts, w, c
+    addlw   '0'
+    call    lcd_data
+    movlw   '.'
+    call    lcd_data
+    movf    hund, w, c
+    call    print_dec2
+${ptr('msg_unit')}
+    call    lcd_print
+
+    movff   value, frac         ; bar graph on the LEDs
+    clrf    bar, c
+make_bar:
+    movlw   28
+    subwf   frac, f, c
+    bnc     show_bar
+    rlcf    bar, f, c           ; C = 1: one more LED
+    bra     make_bar
+show_bar:
+    movff   bar, LATD           ; the LCD is idle, so the LEDs show it
+
+    movlw   229                 ; alarm above about 4.5 V
+    cpfsgt  value, c            ; skip the next line if value > 229
+    bra     no_alarm
+    call    beep
+no_alarm:
+    movlw   200
+    call    delay_ms
+    bra     loop
+
+print_dec2:                     ; print W (0-99) as two digits
+    movwf   num, c
+    movlw   '0'
+    movwf   digc, c
+pd2_10:
+    movlw   10
+    subwf   num, w, c
+    bnc     pd2_out
+    movwf   num, c
+    incf    digc, f, c
+    bra     pd2_10
+pd2_out:
+    movf    digc, w, c
+    call    lcd_data
+    movf    num, w, c
+    addlw   '0'
+    call    lcd_data
+    return
+
+beep:                           ; 50 ms at 2 kHz
+    movlw   100
+    movwf   cycles, c
+beep_loop:
+    bsf     LATC, 2, c
+    movlw   25
+    call    delay_x10us
+    bcf     LATC, 2, c
+    movlw   25
+    call    delay_x10us
+    decfsz  cycles, f, c
+    bra     beep_loop
+    return
+
+${A_ADC}
+
+${A_LCD}
+
+${A_DELAY}
+
+msg_title:  DB  'Voltmeter  AN0', 0
+msg_v:      DB  'V = ', 0
+msg_unit:   DB  ' V   ', 0
+    ALIGN   2
+
+    END     resetVec
+` }
+];
+</script>
